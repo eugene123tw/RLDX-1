@@ -1,6 +1,6 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
+Date: 2026-11-18, synced with the files on disk 2026-11-23. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
 (`RLDX-1/run_scripts/export/rldx_openvino.py`), served on the Arc Pro B70 (`GPU.0`).
 
 ## TL;DR
@@ -17,13 +17,13 @@ protocol, a single episode, well inside run-to-run noise. Both are close to the 
 `RLDX-1.1-FT-LIBERO` (a different checkpoint and episode count). The open-loop parity max-diff misses
 our 5e-2 bar, but mean error and cosine are small, and the closed loop shows no practical loss.
 
-RoboCasa (`RLDX-1.1-FT-ROBOCASA`, full upstream protocol, 1,200 episodes): INT8 asym on the B70 scores
-**71.8 %**, between upstream's 73.1 % `compile` and 71.4 % `any:fp8` on Thor, at 89.6 ms per call vs
-107.3 ms for f16.
+RoboCasa (`RLDX-1.1-FT-ROBOCASA`, full upstream protocol, 1,200 episodes, run on a second B70 machine):
+INT8 asym scores **71.8 %**, between upstream's 73.1 % `compile` and 71.4 % `any:fp8` on Thor, at
+89.1 ms per call vs 106.8 ms for f16.
 
-GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym on the B70 scores
-**58.75 %** against upstream's 60.3 % (bf16 `compile`), inside the ±2.8-point interval. The OV f16 and
-torch bf16 runs on the same protocol are still to do.
+GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes, second B70 machine): INT8 asym
+scores **58.75 %** against upstream's 60.3 % (bf16 `compile`), inside the ±2.8-point interval. The OV
+f16 and torch bf16 runs on the same protocol are still to do.
 
 ## Setup
 
@@ -67,10 +67,15 @@ N_EPISODES=10 bash run_scripts/export/eval_libero_openvino.sh rldx11_ov_int8 \
 | Linear weights (all 274 MatMuls with constant weights) | FP16 | INT8, symmetric, one scale per output channel (NNCF `int8_sym`) |
 | Linear activations | FP16 | INT8, quantized per token at runtime by the GPU plugin (on by default once weights are INT8) |
 | Everything else (norms, SDPA, RoPE, residual adds) | FP16 | FP16 |
-| MSAT state-action residual stream | rescaled by 1/16 | rescaled by 1/16 |
+| MSAT f16 overflow fix | see below | see below |
 
-The IRs measured in this report use the 1/16 rescale below. Later exports use upstream's recipe
-instead (see [f16 overflow: upstream's fix](#f16-overflow-upstreams-fix)).
+Two rescale recipes appear in this report:
+- **1/16 on the whole state-action residual stream** (described below): the LIBERO IRs in `/tmp`, the
+  RoboCasa parity results, the RoboCasa `benchmark_app` and B390 numbers and the RoboCasa 10-episode run.
+- **Upstream's VL-row rescale, 1/64** (see [f16 overflow: upstream's fix](#f16-overflow-upstreams-fix)):
+  every IR now in `exports/` (`vl_row_scale: 0.015625` in `rldx_openvino.json`). The RoboCasa IRs were
+  re-exported on 2026-11-20 and overwrote the 1/16 ones. The B70 `bench` numbers and the 2026-11-20
+  RoboCasa smoke run use them, as does everything on GR-1.
 
 - **The OV analogue of RLDX's `any:fp8`.** `any:fp8` is W8A8 e4m3 with one scale per weight channel and
   activation scales computed per row on every call, with no calibration (`torch._scaled_mm`). Xe2 has no
@@ -221,6 +226,9 @@ Normalized action chunk, 33 fixtures:
 | OV INT8 `int8_sym`, text kept f16 | 7.36e-2 | 8.6e-4 | 0.99891 | `any:fp8` | PASS |
 | **OV INT8 `int8_asym`, B70** | **6.64e-2** | **9.2e-4** | **0.99919** | `any:fp8` | **PASS** |
 
+These rows were measured on the 1/16 IRs (2026-11-18). Parity has not been re-run on the current
+VL-row IRs in `exports/`.
+
 The largest decoded error is always `end_effector_position`. For `int8_asym` the decoded max errors are
 position 6.6e-2, rotation below 4.5e-2 and gripper below 6e-3.
 
@@ -231,11 +239,12 @@ three metrics. They still miss the 5e-2 absolute bar.
 
 Latency, `get_action` median, batch 1, 2 × 50 calls after 10 warm-up calls, OV inference precision
 f16, on the Arc Pro B70 (discrete) and the Arc B390 (integrated GPU of a Core Ultra X7 358H, 30 GB
-shared RAM, NUC). The B70 column was measured on a recorded observation; a blank one gives the same
-timing (INT8 asym: 89.1 vs 89.6 ms), so `bench` needs no fixture. The B390 column used a blank
-observation. The same command measures every IR; quantized IRs carry their compression mode in
-`rldx_openvino.json`. Reports are in `RLDX-1/results/ov_bench/robocasa_bench_<ir>.json` (same file
-names on both machines).
+shared RAM, NUC). The B70 `bench` columns are the current reports in
+`RLDX-1/results/ov_bench/robocasa_bench_<ir>.json`: VL-row IRs, blank observation (2026-11-20). The
+earlier 1/16 IRs gave 107.3 / 86.7 / 89.6 ms on a recorded observation, so neither the rescale recipe
+nor the input content changes the timing, and `bench` needs no fixture. The B390 and `benchmark_app`
+columns were measured on the 1/16 IRs. The same command measures every IR; quantized IRs carry their
+compression mode in `rldx_openvino.json`.
 
 The `benchmark_app` column is OpenVINO's `benchmark_app` on the B70, with the Python host code left out:
 median of 100 iterations, `-hint latency -nireq 1`, f16 inference precision, fed the real inputs of
@@ -243,9 +252,9 @@ RoboCasa fixture `000000`. Logs and JSON reports are in `RLDX-1/results/ov_bench
 
 | IR | B70 get_action (ms) | B70 model (ms) | B70 `benchmark_app` (ms) | B390 get_action (ms) | B390 model (ms) | size |
 |---|---|---|---|---|---|---|
-| f16 | 107.3 | 105.7 | 104.5 | 395.1 | 393.6 | 12 GB |
-| INT8 `int8_sym` | 86.7 (-19 %) | 85.2 | 83.6 (-20 %) | 279.0 (-29 %) | 277.5 | 5.7 GB |
-| **INT8 `int8_asym`** | **89.6 (-16 %)** | **88.1** | **86.3 (-17 %)** | **290.7 (-26 %)** | **289.2** | 5.7 GB |
+| f16 | 106.8 | 105.3 | 104.5 | 395.1 | 393.6 | 12 GB |
+| INT8 `int8_sym` | 86.5 (-19 %) | 84.8 | 83.6 (-20 %) | 279.0 (-29 %) | 277.5 | 5.7 GB |
+| **INT8 `int8_asym`** | **89.1 (-17 %)** | **87.6** | **86.3 (-17 %)** | **290.7 (-26 %)** | **289.2** | 5.7 GB |
 
 The B390 is about 3.3 to 3.7 times slower than the B70. It shares system memory bandwidth, and the
 model is bandwidth-bound, so INT8 weights save more there than on the B70.
@@ -417,8 +426,9 @@ N_EPISODES=5 TASKS=OpenDrawer,TurnOnStove bash $R rldx11_ov_int8asym_smoke \
     exports/rldx11_robocasa_ov_a64_int8asym GPU.0 2
 # Small scale: all 24 tasks x 10 episodes (240 episodes), roughly 1 to 1.5 h at MAX_PARALLEL=4
 N_EPISODES=10 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
-# Full protocol (24 x 50 = 1,200 episodes); resumes the 10-episode run above
-N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
+# Full protocol (24 x 50 = 1,200 episodes). Use a new RUN_NAME: rldx11_ov_int8asym holds the 1/16 IR's
+# 10-episode run, and the RoboCasa manifest does not record vl_row_scale, so a resume would mix IRs
+N_EPISODES=50 bash $R rldx11_ov_int8asym_vl64 exports/rldx11_robocasa_ov_a64_int8asym GPU.0
 # Same for f16
 N_EPISODES=50 bash $R rldx11_ov_f16 exports/rldx11_robocasa_ov_a64 GPU.0
 ```
@@ -426,8 +436,9 @@ N_EPISODES=50 bash $R rldx11_ov_f16 exports/rldx11_robocasa_ov_a64 GPU.0
 Outputs go to `output_final/robocasa/<RUN_NAME>/`: per-task videos, `simulation_results.csv`,
 `eval.log`, plus `server.log`, `manifest.json` and `summary.csv` at the top.
 
-The quick check ran end to end with the INT8 asym export: `OpenDrawer` 5/5, `TurnOnStove` 3/5, 8/10
-pooled, no server errors. Lanes 0 to 4 produced `env00` to `env04`, as upstream's layout does. Ten
+The quick check ran end to end with the INT8 asym export. The latest run (2026-11-20, VL-row IR, in
+`output_final/robocasa/rldx11_ov_int8asym_smoke/`) gave `OpenDrawer` 5/5, `TurnOnStove` 2/5, 7/10
+pooled, no server errors. The first run on the 1/16 IR gave 8/10 (`TurnOnStove` 3/5). Lanes 0 to 4 produced `env00` to `env04`, as upstream's layout does. Ten
 episodes are too few to compare with the 72.3 % upstream reports for this checkpoint.
 
 ### Result: INT8 asym, 24 tasks × 10 episodes
@@ -436,8 +447,8 @@ episodes are too few to compare with the 72.3 % upstream reports for this checkp
 N_EPISODES=10 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
 ```
 
-Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`) on the B70 (`GPU.0`), f16 inference precision
-(device default), seed 42, 5 lanes × 2 episodes per task, 16 actions per call, 720 steps (1,000 for
+Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`, 1/16 rescale, as exported on 2026-11-18;
+since overwritten by the VL-row IR) on the B70 (`GPU.0`), f16 inference precision (device default), seed 42, 5 lanes × 2 episodes per task, 16 actions per call, 720 steps (1,000 for
 `OpenDoubleDoor`), `MAX_PARALLEL=4`. Outputs are in `output_final/robocasa/rldx11_ov_int8asym/`.
 
 | | Value |
@@ -510,6 +521,9 @@ environments per process, then its swap chain). `N_EPISODES` and `TASK_LIMIT` wo
 smoke runs.
 
 ### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
+
+> Run on a second machine with a B70. Its outputs are on that machine; in this checkout
+> `output_final/robocasa/rldx11_ov_int8asym/` holds the 10-episode run above.
 
 ```bash
 N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
@@ -788,10 +802,27 @@ baseline goes to `output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep
   identical runs).
 - Report upstream's 60.3 % alongside ours, but the bf16 baseline is our own run on the same scenes.
 
-**Status.** Done: exports, the OV f16 smoke run with fixtures, f16 parity (above) and the INT8 asym
-full run (below). Not run yet: the OV f16 full run, the torch bf16 baseline, INT8 parity and latency.
+**Status.** Done: simulator setup, the three exports (`vl_row_scale` 1/64, 2026-11-20; our cognition-row
+peak went from 3.47e5 to 5.4e3), smoke runs with 64 fixtures from the f16 one, f16 parity (above) and a
+torch bf16 smoke run of one task, all on this machine; the INT8 asym full run (below) on a second B70
+machine. Not run yet: the OV f16 and torch bf16 full runs, INT8 parity, latency and the
+`--no-f16-safe` export.
+
+Smoke runs (episode 0 of each lane, counted from the episode videos; no NaN, inf or error in any
+`server.log`):
+
+| Run | `PnPCanToDrawerClose` | `PnPCupToDrawerClose` |
+|---|---|---|
+| OV f16 (`rldx11_gr1_ov_f16_smoke`) | 3/5 | 0/4 (lane 4 not recorded; no `summary.csv`) |
+| OV INT8 sym (`rldx11_gr1_ov_int8_smoke`) | 3/5 | 1/5 |
+| OV INT8 asym (`rldx11_gr1_ov_int8asym_smoke`) | 5/5 | 1/5 |
+| torch bf16 `compile` (`RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep5_seed42_t1_resetproto`) | not run | 1/5 |
+
+Five episodes per task say nothing about precision.
 
 ### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
+
+> Run on a second machine with a B70. Its outputs are on that machine, not in this checkout.
 
 ```bash
 N_EPISODES=50 bash $R rldx11_gr1_ov_int8asym exports/rldx11_gr1_ov_a64_int8asym GPU.0
@@ -873,8 +904,8 @@ Observations:
   potato 36 %) and `PnPCupToDrawerClose` (38 %). Plate destinations are the easiest (78 %).
 - Per lane (scene layout seed), success ranges from 127/240 (52.9 %, lane 1) to 151/240 (62.9 %,
   lane 2). This spread is within the per-lane noise (about ±6.2 points).
-- Against the OV f16 smoke run (episode 0 of every lane, same scenes): `PnPCanToDrawerClose` 5/5 in
-  both, `PnPCupToDrawerClose` 0/5 here vs 1/5 for f16. Five episodes say nothing about precision.
+- Episode 0 of every lane uses the smoke-run scenes. The smoke runs are in the table above (f16 3/5 and
+  0/4, INT8 asym 5/5 and 1/5). Five episodes say nothing about precision.
 - This run alone cannot say whether the 1.55-point gap or the weak tasks come from INT8 or from the
   checkpoint. That needs the OV f16 and torch bf16 runs on the same protocol.
 
@@ -887,8 +918,11 @@ Observations:
 | `RLDX-1/run_scripts/export/eval_robocasa_openvino.sh` | Closed-loop RoboCasa with the OV server; full or partial (`N_EPISODES`, `TASKS`, `TASK_LIMIT`) |
 | `RLDX-1/run_scripts/export/eval_gr1_openvino.sh` | Closed-loop GR-1 Tabletop with the OV server and the reset protocol; `RECORD_DIR` for fixtures |
 | `RLDX-1/results/ov_bench/*.json` | Bench and parity reports |
-| `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | f16 and INT8 IRs (in `/tmp`; move them out to keep them) |
+| `RLDX-1/exports/rldx11_{robocasa,gr1}_ov_a64{,_int8,_int8asym}` | RoboCasa and GR-1 IRs, VL-row rescale 1/64 (2026-11-20) |
+| `RLDX-1/fixtures/{libero,robocasa,gr1}`, `RLDX-1/fixtures/rldx11_*_ref_fp32.npz` | Parity fixtures (8, 33, 64) and cached fp32 references |
+| `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | LIBERO f16 and INT8 IRs, 1/16 rescale (in `/tmp`; move them out to keep them) |
 | `/tmp/ov_profile.py` | Per-layer GPU profile script (`PERF_COUNT`) |
+| Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 
 ## TODO
 
@@ -926,21 +960,26 @@ frames, 24 kitchen tasks × 50 episodes, success 73.1 % `compile` / 71.4 % `any:
 - [x] OV INT8 asym on the B70, `N_EPISODES=10`: 72.9 % (175/240).
 - [ ] OV f16 on the B70, `N_EPISODES=10`, same protocol, to compare with INT8 asym.
 - [ ] Torch baseline on the RTX 3090 with upstream `eval_robocasa.sh` (`N_GPUS=1`).
-- [x] Full protocol (`N_EPISODES=50`) for INT8 asym: 71.8 % (861/1,200).
+- [x] Full protocol (`N_EPISODES=50`) for INT8 asym: 71.8 % (861/1,200), second machine.
 - [ ] Full protocol (`N_EPISODES=50`) for f16, to compare with INT8 asym per task (stove, microwave PnP).
-- [ ] Re-export with the VL-row rescale (the current IRs use 1/16) and re-check parity.
+- [x] Re-export with the VL-row rescale (2026-11-20) and re-run `bench` (106.8 / 86.5 / 89.1 ms).
+- [ ] Re-check parity on the VL-row IRs.
+- [ ] Record `vl_row_scale` in the RoboCasa runner's `manifest.json`, as the GR-1 runner does.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, requested by upstream; 24 tasks × 50 episodes, reported 60.3 %):
 - [x] OV closed-loop runner `run_scripts/export/eval_gr1_openvino.sh` (upstream `eval_gr1.sh` untouched).
-- [ ] Set up the simulator (`INSTALL_FLASH_ATTN=0 setup_gr1.sh`) and download the checkpoint.
-- [ ] Export f16 (VL-row rescale), INT8 sym and INT8 asym; record the cognition-row peak before and after.
+- [x] Set up the simulator (`INSTALL_FLASH_ATTN=0 setup_gr1.sh`) and download the checkpoint.
+- [x] Export f16 (VL-row rescale), INT8 sym and INT8 asym; cognition-row peak 3.47e5 -> 5.4e3.
 - [ ] Optional: `--no-f16-safe` export to show the overflow on GPU f16.
-- [ ] Smoke runs (f16 with `RECORD_DIR`, INT8 sym, INT8 asym), then open-loop parity (f32, f16, INT8
-      sym and asym, torch bf16 / `any:fp8`).
-- [ ] Full protocol: OV f16 and OV INT8 asym on the B70, torch bf16 (`eval_gr1.sh`, `N_GPUS=1`) on the 3090.
+- [x] Smoke runs (f16 with `RECORD_DIR`, INT8 sym, INT8 asym). The f16 one is missing lane 4 of
+      `PnPCupToDrawerClose`.
+- [x] Open-loop parity: f32, f16, torch bf16 / `any:fp8`.
+- [ ] Open-loop parity: INT8 sym and asym.
+- [x] Full protocol, OV INT8 asym on the B70: 58.75 % (705/1,200), second machine.
+- [ ] Full protocol: OV f16 on the B70, torch bf16 (`eval_gr1.sh`, `N_GPUS=1`) on the 3090.
 - [ ] Latency: `bench` for f16, INT8 sym and INT8 asym on the B70 (and B390), torch `compile` on the 3090,
       `benchmark_app` on the B70.
-- [ ] Same three runs on RoboCasa with the new rescale, and report both benchmarks to upstream.
+- [ ] Same three runs on RoboCasa with the new rescale (IRs re-exported), and report both benchmarks to upstream.
 
 Engineering:
 - [ ] Batch > 1 export, so `N_ENVS=5` works and throughput can be measured.
