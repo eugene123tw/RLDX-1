@@ -24,7 +24,7 @@ INT8 asym scores **71.8 %**, between upstream's 73.1 % `compile` and 71.4 % `any
 RoboCasa export optimizations (2026-12-01, ported from the RLWRLD OpenVINO workspace, see
 [RoboCasa export optimizations](#robocasa-export-optimizations-2026-12-01)): f16 **107.3 → 97.4 ms
 (-9 %)**, INT8 asym **89.7 → 78.3 ms (-13 %)** on the B70, open-loop parity unchanged within noise.
-Closed loop not re-run yet.
+On the Arc B390 iGPU, INT8 asym goes **283.0 → 251.7 ms (-11 %)**. Closed loop not re-run yet.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes, second B70 machine): INT8 asym
 scores **58.75 %** against upstream's 60.3 % (bf16 `compile`), inside the ±2.8-point interval. The OV
@@ -466,14 +466,14 @@ part of the INT8 max difference may come from the rescale recipe rather than the
 **Comparison with RLWRLD's numbers.** Their breakdown (iGPU box, separate graphs, bf16 and INT8 sym, with
 their plugin patches) is not in their README, which only reports the B580:
 
-| | RLWRLD iGPU (backbone + denoise) | RLWRLD README, B580 (backbone) | Ours, B70 (one graph, end to end) |
-|---|---|---|---|
-| bf16 / f16 stock | 262 + 96 = 358 ms | 121.9 ms | 107.3 ms |
-| after export optimizations | 230 + 96 ≈ 326 ms (-8.9 % end to end, -12.2 % backbone) | 98.1 ms (-19.5 %) | 97.4 ms (-9.2 %) |
-| after OV plugin patches | 215 + 96 ≈ 311 ms | not in the table | not applied |
-| INT8 stock | 203.9 + 53.5 = 257.4 ms (sym) | — | 89.7 ms (asym) |
-| after export optimizations | 153.8 + 53.5 ≈ 207.3 ms (-19.5 %) | — | 78.3 ms (-12.7 %) |
-| after OV plugin patches | 137 + 53.5 = 190.5 ms | — | not applied |
+| | RLWRLD iGPU (backbone + denoise) | RLWRLD README, B580 (backbone) | Ours, B70 (one graph, end to end) | Ours, B390 (one graph, end to end) |
+|---|---|---|---|---|
+| bf16 / f16 stock | 262 + 96 = 358 ms | 121.9 ms | 107.3 ms | 395.1 ms (1/16 IR, 2026-11-18) |
+| after export optimizations | 230 + 96 ≈ 326 ms (-8.9 % end to end, -12.2 % backbone) | 98.1 ms (-19.5 %) | 97.4 ms (-9.2 %) | not measured |
+| after OV plugin patches | 215 + 96 ≈ 311 ms | not in the table | not applied | not applied |
+| INT8 stock | 203.9 + 53.5 = 257.4 ms (sym) | — | 89.7 ms (asym) | 283.0 ms (asym) |
+| after export optimizations | 153.8 + 53.5 ≈ 207.3 ms (-19.5 %) | — | 78.3 ms (-12.7 %) | 251.7 ms (asym, -11.1 %) |
+| after OV plugin patches | 137 + 53.5 = 190.5 ms | — | not applied | not applied |
 
 - The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
   fused before.
@@ -482,6 +482,42 @@ their plugin patches) is not in their README, which only reports the B580:
 - Their plugin patches would add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
   (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
 - We still use INT8 asym: INT8 sym failed the `any:fp8` bar on RoboCasa (1.50e-1 max).
+
+**Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
+inference precision (device default), fixture `000000`, idle machine. The "before" IR is the 1/16 one
+that gave 290.7 ms on 2026-11-18. Its row is 1 × 30 calls; the optimized row is 2 × 50.
+
+| IR | get_action | model | GPU device time (`PERF_COUNT`) |
+|---|---|---|---|
+| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 283.0 ms | 281.5 ms | 273.1 ms |
+| INT8 asym `_a128_opt_int8asym` | **251.7 ms (-11.1 %)** | 250.2 ms | 242.1 ms |
+
+Device time per call by op type (`/tmp/ov_prof_types.py <export> <fixture>`, mean of 10 calls):
+
+| Op type | `_a64_int8asym` | `_a128_opt_int8asym` |
+|---|---|---|
+| FullyConnectedCompressed (INT8 GEMM) | 141.4 ms | 141.6 ms |
+| Transpose | 25.6 ms | 21.5 ms |
+| DynamicQuantize | 16.0 ms | 15.9 ms |
+| SDPA (fused, `ocl::sdpa::opt`) | 12.8 ms | 15.6 ms (now includes the text layers) |
+| Crop + Split | 14.5 ms | 1.1 ms |
+| MatMul + Softmax (unfused attention) | 11.0 ms | 0.4 ms |
+| ScatterElementsUpdate | 10.9 ms | 10.8 ms |
+| NonZero | 4.8 ms | — |
+| **Total device time** | **273.1 ms** | **242.1 ms** |
+
+- The gain (-11 %) is close to the B70's (-12.7 %), and it comes from the same ops.
+- Discard the first measurement of 342.5 ms. It was taken right after the export and quantize on the
+  same box, and three idle-machine runs since gave 251.7 to 251.8 ms. Bench the B390 on an idle machine:
+  it shares its 30 GB of RAM with the GPU, and swap was in use after the export.
+- The remaining gap to RLWRLD's 197.8 ms (INT8 asym, all patches, Robinson with 9600 MT/s memory, bf16
+  graphs) lies in the ops their plugin patches target:
+  - ScatterElementsUpdate still runs the reference kernel (3 × 3.6 ms; patch 1).
+  - DynamicQuantize runs as 421 separate kernels (patches 3 and 4).
+  - The INT8 GEMMs take 141.6 ms (patch 5, worth about 8 % of the backbone on their box).
+- 20.5 ms of `permute_ref` Transposes remain, the largest (6.7 ms) in the motion block's
+  `stss_transformation`.
+- The GPU plugin runs every SDPA here with `ocl::sdpa::opt`, not the micro kernel that patch 2 retunes.
 
 **Commands.**
 
@@ -499,8 +535,8 @@ cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
 
 Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took about 3 min on this machine.
 
-**Status.** Not done yet: closed-loop RoboCasa on the new IRs, re-exports of GR-1 and LIBERO, a B390 run, and
-RLWRLD's plugin patches on the B70.
+**Status.** Done: INT8 asym on the B390 (above). Not done yet: closed-loop RoboCasa on the new IRs,
+re-exports of GR-1 and LIBERO, the f16 IR on the B390, and RLWRLD's plugin patches on the B70 and B390.
 
 ## RoboCasa success rate (OV on the B70)
 
@@ -1065,6 +1101,7 @@ Observations:
 | `RLDX-1/fixtures/{libero,robocasa,gr1}`, `RLDX-1/fixtures/rldx11_*_ref_fp32.npz` | Parity fixtures (8, 33, 64) and cached fp32 references |
 | `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | LIBERO f16 and INT8 IRs, 1/16 rescale (in `/tmp`; move them out to keep them) |
 | `/tmp/ov_profile.py` | Per-layer GPU profile script (`PERF_COUNT`) |
+| `/tmp/ov_prof_types.py` (B390 NUC) | GPU time per op type, per (type, kernel) and top nodes for an export and fixture (`PERF_COUNT`) |
 | Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 
 ## TODO
@@ -1086,7 +1123,8 @@ Latency:
 - [ ] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) before switching evals.
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
 - [ ] Try RLWRLD's plugin patches 1, 3, 4 on the B70 (source build of OpenVINO).
-- [ ] Bench the optimized IRs on the B390.
+- [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
+- [ ] Bench the optimized f16 IR on the B390.
 - [ ] Test OV `ACTIVATIONS_SCALE_FACTOR` as a replacement for the manual residual rescale (needs a
       `--no-f16-safe` export).
 
