@@ -5,12 +5,31 @@ from rldx.planner.input.text_attention import TextAttentionPlan
 from rldx.planner.input.token_compression import TokenCompressionPlan
 
 
+def masked_scatter_rows(
+    destination: torch.Tensor, row_mask: torch.Tensor, source: torch.Tensor
+) -> torch.Tensor:
+    """``destination.masked_scatter(row_mask[..., None], source)`` for a per-row mask.
+
+    Gathers the source row of every selected row by its rank instead of compacting the mask,
+    so every intermediate shape is static (no ``NonZero`` for graph exporters such as OpenVINO).
+    """
+    width = destination.shape[-1]
+    flat_mask = row_mask.reshape(-1)
+    source = source.reshape(-1, width)
+    # int64 before cumsum: exporters may keep a narrow integer type for bool sums.
+    rank = (flat_mask.to(torch.int64).cumsum(0) - 1).clamp(0, source.shape[0] - 1)
+    flat = torch.where(flat_mask[:, None], source[rank], destination.reshape(-1, width))
+    return flat.reshape(destination.shape)
+
+
 def _masked_scatter_with_cat_promotion(
-    destination: torch.Tensor, mask: torch.Tensor, source: torch.Tensor
+    destination: torch.Tensor, row_mask: torch.Tensor, source: torch.Tensor
 ) -> torch.Tensor:
     """Scatter with the dtype promotion performed by the legacy ``torch.cat`` path."""
     output_dtype = torch.promote_types(destination.dtype, source.dtype)
-    return destination.to(output_dtype).masked_scatter(mask, source.to(output_dtype))
+    return masked_scatter_rows(
+        destination.to(output_dtype), row_mask, source.to(output_dtype)
+    )
 
 
 class LayerWrapper(nn.Module):
@@ -74,7 +93,7 @@ class LayerWrapper(nn.Module):
             source_order = plan.compress.to(torch.int64).argsort(descending=True, stable=True)
             motion_source = motion_token.gather(0, source_order.unsqueeze(1).expand(-1, dim))
             hidden_states = _masked_scatter_with_cat_promotion(
-                gathered, motion_slot.unsqueeze(-1).expand(-1, -1, dim), motion_source
+                gathered, motion_slot, motion_source
             )
             compressed_attention_mask = kwargs.get("compressed_attention_mask")
             if compressed_attention_mask is None:

@@ -385,6 +385,15 @@ def cmd_export(args: argparse.Namespace) -> int:
             f"unpadded prompt: max|diff| = {err:.3e}"
         )
 
+    if args.split_vision_qkv:
+        for block in model.backbone.qwen_model.model.visual.blocks:
+            block.attn.split_qkv()
+        with torch.no_grad():
+            err = float((export(*sample) - reference).abs().max())
+        print(f"[export] vision q/k/v split exactness (fp32): max|diff| = {err:.3e}")
+        if err > args.rescale_tol:
+            raise RuntimeError(f"vision q/k/v split changed outputs by {err:.3e}")
+
     if args.f16_safe:
         # Both patches leave fp32 outputs unchanged (up to the VL-row norm eps).
         msat.rescale_vl_rows(args.vl_row_scale)
@@ -418,6 +427,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         "embodiment_tag": tag.name,
         "text_bucket": text_bucket,
         "hidden_alignment": args.hidden_alignment,
+        "split_vision_qkv": args.split_vision_qkv,
         "action_dim": model.action_model.action_dim,
         "noise_shape": list(export.noise_shape),
         "input_spec": asdict(model.backbone.input_spec),
@@ -735,6 +745,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-compress-to-fp16", dest="compress_to_fp16", action="store_false")
     p.add_argument("--hidden-alignment", type=int, default=1,
                    help="zero-pad SwiGLU/vision-MLP hidden widths to this multiple (64 for INT8 GPU)")
+    p.add_argument("--no-split-vision-qkv", dest="split_vision_qkv", action="store_false",
+                   help="keep the fused vision qkv projection (one MatMul + reshape/unbind)")
     p.add_argument("--check-device", default="CPU", help="OpenVINO device for a post-export check ('' to skip)")
     p.set_defaults(func=cmd_export)
 

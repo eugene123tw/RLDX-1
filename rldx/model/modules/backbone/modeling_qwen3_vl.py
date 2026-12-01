@@ -32,6 +32,7 @@ from typing import Any, Callable, Optional, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
@@ -257,12 +258,32 @@ class Qwen3VLVisionAttention(nn.Module):
         self.head_dim = self.dim // self.num_heads
         self.num_key_value_groups = 1  # needed for eager attention
         self.qkv = nn.Linear(self.dim, self.dim * 3, bias=True)
+        self.qkv_split: Optional[nn.ModuleList] = None
         self.proj = nn.Linear(self.dim, self.dim)
         self.scaling = self.head_dim**-0.5
         self.config = config
         self.attention_dropout = 0.0
         self.is_causal = False
         self._apply_rope = apply_rotary_pos_emb_vision
+
+    @torch.no_grad()
+    def split_qkv(self) -> None:
+        """Run ``qkv`` as three exact q / k / v projections (for export only).
+
+        Graph exporters then emit three MatMuls instead of one MatMul plus the
+        reshape / permute / unbind that splits its output.
+        """
+        if self.qkv_split is not None:
+            return
+        if type(self.qkv) is not nn.Linear:
+            raise ValueError("split_qkv needs a plain nn.Linear qkv projection")
+        split = nn.ModuleList()
+        for weight, bias in zip(self.qkv.weight.chunk(3), self.qkv.bias.chunk(3), strict=True):
+            linear = nn.Linear(self.dim, self.dim, device=weight.device, dtype=weight.dtype)
+            linear.weight.copy_(weight)
+            linear.bias.copy_(bias)
+            split.append(linear.requires_grad_(False))
+        self.qkv_split = split
 
     def forward(
         self,
@@ -275,12 +296,18 @@ class Qwen3VLVisionAttention(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
-        query_states, key_states, value_states = (
-            self.qkv(hidden_states)
-            .reshape(seq_length, 3, self.num_heads, -1)
-            .permute(1, 0, 2, 3)
-            .unbind(0)
-        )
+        if self.qkv_split is not None:
+            query_states, key_states, value_states = (
+                linear(hidden_states).reshape(seq_length, self.num_heads, -1)
+                for linear in self.qkv_split
+            )
+        else:
+            query_states, key_states, value_states = (
+                self.qkv(hidden_states)
+                .reshape(seq_length, 3, self.num_heads, -1)
+                .permute(1, 0, 2, 3)
+                .unbind(0)
+            )
         cos, sin = position_embeddings
         query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
 
@@ -315,26 +342,42 @@ class Qwen3VLVisionAttention(nn.Module):
             # Other implementations: Process each chunk separately
             if sequence_lengths is None:
                 sequence_lengths = tuple((cu_seqlens[1:] - cu_seqlens[:-1]).tolist())
-            splits = [
-                torch.split(tensor, sequence_lengths, dim=2)
-                for tensor in (query_states, key_states, value_states)
-            ]
+            chunk = sequence_lengths[0]
+            if all(length == chunk for length in sequence_lengths):
+                # Equal-size images: one batched call instead of one per image.
+                # Direct 4D SDPA: the transformers wrapper traces to a 5D graph that
+                # OpenVINO GPU does not run as a fused kernel.
+                count = len(sequence_lengths)
+                batched = [
+                    tensor.reshape(self.num_heads, count, chunk, -1).transpose(0, 1)
+                    for tensor in (query_states, key_states, value_states)
+                ]
+                attn_output = F.scaled_dot_product_attention(
+                    *batched,
+                    dropout_p=0.0 if not self.training else self.attention_dropout,
+                    scale=self.scaling,
+                ).transpose(1, 2)
+            else:
+                splits = [
+                    torch.split(tensor, sequence_lengths, dim=2)
+                    for tensor in (query_states, key_states, value_states)
+                ]
 
-            attn_outputs = [
-                attention_interface(
-                    self,
-                    q,
-                    k,
-                    v,
-                    attention_mask=None,
-                    scaling=self.scaling,
-                    dropout=0.0 if not self.training else self.attention_dropout,
-                    is_causal=False,
-                    **kwargs,
-                )[0]
-                for q, k, v in zip(*splits)
-            ]
-            attn_output = torch.cat(attn_outputs, dim=1)
+                attn_outputs = [
+                    attention_interface(
+                        self,
+                        q,
+                        k,
+                        v,
+                        attention_mask=None,
+                        scaling=self.scaling,
+                        dropout=0.0 if not self.training else self.attention_dropout,
+                        is_causal=False,
+                        **kwargs,
+                    )[0]
+                    for q, k, v in zip(*splits)
+                ]
+                attn_output = torch.cat(attn_outputs, dim=1)
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         attn_output = self.proj(attn_output)

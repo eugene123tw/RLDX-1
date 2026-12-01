@@ -12,6 +12,7 @@ from rldx.configs.execution import InferenceRuntimeProfile, RuntimeProfile, Trai
 from rldx.configs.model.rldx import BackboneLoraConfig
 from rldx.dist import rank_zero_print as _print
 from rldx.model.lora import inject_lora
+from rldx.model.modules.backbone.layer_wrapper import masked_scatter_rows
 from rldx.model.modules.backbone.modeling_vtc import (
     COMPRESSION_LAYER,
     VTC_Qwen3VL,
@@ -413,7 +414,7 @@ class VTCQwen3VLBackbone(nn.Module):
             image_mask, _ = self.qwen_model.model.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            inputs_embeds = masked_scatter_rows(inputs_embeds, image_mask[..., 0], image_embeds)
 
         if pixel_values_videos is not None:
             video_embeds, deepstack_video_embeds = self.qwen_model.model.get_video_features(

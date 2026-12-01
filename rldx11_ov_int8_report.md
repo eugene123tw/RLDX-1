@@ -1,6 +1,6 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, synced with the files on disk 2026-11-23. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
+Date: 2026-11-18, synced with the files on disk 2026-11-23; export optimizations added 2026-12-01. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
 (`RLDX-1/run_scripts/export/rldx_openvino.py`), served on the Arc Pro B70 (`GPU.0`).
 
 ## TL;DR
@@ -20,6 +20,11 @@ our 5e-2 bar, but mean error and cosine are small, and the closed loop shows no 
 RoboCasa (`RLDX-1.1-FT-ROBOCASA`, full upstream protocol, 1,200 episodes, run on a second B70 machine):
 INT8 asym scores **71.8 %**, between upstream's 73.1 % `compile` and 71.4 % `any:fp8` on Thor, at
 89.1 ms per call vs 106.8 ms for f16.
+
+RoboCasa export optimizations (2026-12-01, ported from the RLWRLD OpenVINO workspace, see
+[RoboCasa export optimizations](#robocasa-export-optimizations-2026-12-01)): f16 **107.3 → 97.4 ms
+(-9 %)**, INT8 asym **89.7 → 78.3 ms (-13 %)** on the B70, open-loop parity unchanged within noise.
+Closed loop not re-run yet.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes, second B70 machine): INT8 asym
 scores **58.75 %** against upstream's 60.3 % (bf16 `compile`), inside the ±2.8-point interval. The OV
@@ -361,6 +366,141 @@ done
 
 Compare the parity output with the table above. `--torch-candidates` is left out because it needs CUDA;
 its calibration rows (torch bf16 and `any:fp8`) are already in the table.
+
+## RoboCasa export optimizations (2026-12-01)
+
+**Source.** RLWRLD's OpenVINO workspace for the same checkpoint
+(`RLWRLD-RLDX-1.1-ROBOCASA-main`, pinned to RLDX-1 `v1.1.0` like our `dev-1.1`). It exports two bf16 graphs
+(`backbone`, `denoise`) with `torch.export`, applies its fixes as runtime monkey-patches and IR rewrites, and
+measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
+`v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead. Their IR
+rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
+Their OpenVINO plugin patches (`patches/ov/`) are not applied: everything below is stock pip OpenVINO
+2026.4.1.
+
+| RLWRLD item | Ours | Where |
+|---|---|---|
+| Export patches 2, 4, 5, 6a (needed to convert) | already in `dev-1.1`, or not needed by our `ov.convert_model` trace | — |
+| Export patch 1: `masked_scatter` → static `index_copy` | `masked_scatter_rows`: gathers each selected row by its rank, no `NonZero`; used for the image scatter and the layer-4 motion-slot insert | `layer_wrapper.py`, `adapter.py` |
+| Export patch 3: one batched SDPA over the 12 images | batched attention when all images have the same length, called as a direct 4D `F.scaled_dot_product_attention` | `modeling_qwen3_vl.py` |
+| IR Fix 1 + 2: fold the qkv split into the MatMul | `Qwen3VLVisionAttention.split_qkv()`: three exact q/k/v projections, applied by `export` (`--no-split-vision-qkv` to skip) | `modeling_qwen3_vl.py`, `rldx_openvino.py` |
+| IR Fix 4: boolean SDPA masks → additive | additive float mask in the text attention, and KV heads expanded instead of `enable_gqa` | `qwen3vl_execution.py` |
+| K-pad every MLP K to 128 | `--hidden-alignment 128` (we already exported with 64) | `export` flag |
+| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | not applied | — |
+
+Every change is exact in fp32: q/k/v split 0.0, batched vs per-image attention 0.0, static scatter
+`torch.equal`, OV CPU f32 vs torch fp32 still 1.1e-3. The scatter and attention changes also run in eager
+torch (same results); only the q/k/v split is export-only.
+
+**What OpenVINO GPU needs to fuse attention.** The first build of these changes was about 3 % *slower*
+(f16 110.5 ms, INT8 asym 91.3 ms). Per-op profiling showed no fused SDPA kernel at all: every attention had
+been decomposed into MatMul + Softmax + Transpose. Stand-alone tests on the B70 pin down the rule: the GPU
+plugin keeps `ScaledDotProductAttention` as its fused kernel only for **4D** inputs with a **non-boolean**
+mask.
+
+| SDPA in the IR | Fused on GPU? |
+|---|---|
+| MSAT `[1,24,82,64]`, no mask | yes |
+| vision batched, 4D `[12,16,256,72]` | yes |
+| vision batched, 5D `[12,16,1,256,72]` (traced through the transformers SDPA wrapper) | no |
+| text, 5D GQA `[1,8,4,303,128]`, boolean mask (`enable_gqa=True`; also in the old IR) | no |
+| text, 5D GQA, float mask | no |
+
+So the text attention had never run fused, even in the original IR. Calling SDPA directly for the batched
+vision path and expanding KV heads (`repeat_interleave`) for the text path makes all 93 attentions 4D with a
+float mask, and all of them fused.
+
+**Graph** (RoboCasa, batch 1, both alignments give the same counts):
+
+| | `_a64` (before) | `_a64_opt` / `_a128_opt` |
+|---|---|---|
+| Ops | 17,411 | 16,449 |
+| `ScaledDotProductAttention` | 390 (324 vision, 18 text, 48 MSAT) | 93 (27, 18, 48) |
+| `NonZero` (dynamic output shape) | 2 | 0 |
+| `Transpose` | 770 | 558 |
+| `MatMul` | 454 | 508 (+54 from the q/k/v split) |
+
+**GPU profile** (`PERF_COUNT`, f16, device time per call, top op types;
+`physical-ai-studio/tmp_scripts/rldx11_ov_profile_ops.py`):
+
+| Op type | `_a64` | `_a64_opt` |
+|---|---|---|
+| FullyConnected | 64.5 ms | 65.3 ms |
+| SDPA (fused) | 3.9 ms | 6.0 ms (now includes the text layers) |
+| Transpose | 4.8 ms | 4.0 ms |
+| NonZero | 4.5 ms | — |
+| MatMul (unfused attention) | 3.6 ms | — |
+| ScatterElementsUpdate | 3.2 ms | 3.2 ms (target of RLWRLD plugin patch 1) |
+| Crop + Split (qkv split, per-image loop) | 3.5 ms | 0.3 ms |
+| **Total device time** | **100.5 ms** | **90.1 ms** |
+
+**Latency**, B70 `bench` (median `get_action`, 2 × 50 calls after 10 warm-up, recorded fixture `000000`):
+
+| IR | get_action | model | vs before |
+|---|---|---|---|
+| f16 `_a64` (before) | 107.3 ms | 105.8 ms | |
+| f16 `_a64_opt` | **97.4 ms** | 95.9 ms | -9.2 % |
+| f16 `_a128_opt` | 97.6 ms | 96.0 ms | -9.0 % |
+| INT8 asym `_a64_int8asym` (before) | 89.7 ms | 88.2 ms | |
+| INT8 asym `_a64_opt_int8asym` | 79.0 ms | 77.5 ms | -11.9 % |
+| INT8 asym `_a128_opt_int8asym` | **78.3 ms** | 76.8 ms | -12.7 % |
+
+`--hidden-alignment 128` brings nothing in f16 and about 1 % in INT8: 64 already avoided the slow INT8
+fallback, so RLWRLD's K-pad gain was already in our baseline.
+
+**Open-loop parity**, 32 RoboCasa fixtures vs the cached torch fp32 reference, B70 f16 precision:
+
+| IR | max \|diff\| | mean \|diff\| | min cosine | Bar |
+|---|---|---|---|---|
+| f16 `_a64` (before, 1/16 IR) | 2.77e-2 | 2.0e-4 | 0.99987 | |
+| f16 `_a64_opt` | 2.97e-2 | 2.02e-4 | 0.99985 | f16: PASS |
+| f16 `_a128_opt` | 2.87e-2 | 2.04e-4 | 0.99986 | f16: PASS |
+| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 6.64e-2 | 9.2e-4 | 0.99919 | |
+| INT8 asym `_a64_opt_int8asym` | 9.95e-2 | 8.89e-4 | 0.99871 | `any:fp8`: PASS |
+| INT8 asym `_a128_opt_int8asym` | 8.34e-2 | 9.06e-4 | 0.99879 | `any:fp8`: PASS |
+
+f16 is unchanged. INT8 asym has the same mean error but a higher worst case than the earlier 1/16 IR, still
+inside upstream `any:fp8` (1.34e-1 / 1.09e-3 / 0.99698). The "before" rows predate the VL-row rescale, so
+part of the INT8 max difference may come from the rescale recipe rather than these changes.
+
+**Comparison with RLWRLD's numbers.** Their breakdown (iGPU box, separate graphs, bf16 and INT8 sym, with
+their plugin patches) is not in their README, which only reports the B580:
+
+| | RLWRLD iGPU (backbone + denoise) | RLWRLD README, B580 (backbone) | Ours, B70 (one graph, end to end) |
+|---|---|---|---|
+| bf16 / f16 stock | 262 + 96 = 358 ms | 121.9 ms | 107.3 ms |
+| after export optimizations | 230 + 96 ≈ 326 ms (-8.9 % end to end, -12.2 % backbone) | 98.1 ms (-19.5 %) | 97.4 ms (-9.2 %) |
+| after OV plugin patches | 215 + 96 ≈ 311 ms | not in the table | not applied |
+| INT8 stock | 203.9 + 53.5 = 257.4 ms (sym) | — | 89.7 ms (asym) |
+| after export optimizations | 153.8 + 53.5 ≈ 207.3 ms (-19.5 %) | — | 78.3 ms (-12.7 %) |
+| after OV plugin patches | 137 + 53.5 = 190.5 ms | — | not applied |
+
+- The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
+  fused before.
+- Their INT8 gain is larger because their stock INT8 IR had no K-pad, so OV ran bf16 GEMMs (their README);
+  our baseline already had `--hidden-alignment 64`.
+- Their plugin patches would add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
+  (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
+- We still use INT8 asym: INT8 sym failed the `any:fp8` bar on RoboCasa (1.50e-1 max).
+
+**Commands.**
+
+```bash
+cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
+.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA --observation fixtures/robocasa/000000 \
+    --hidden-alignment 128 --output exports/rldx11_robocasa_ov_a128_opt
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt \
+    --output exports/rldx11_robocasa_ov_a128_opt_int8asym --mode int8_asym
+.venv/bin/python $S bench --backend openvino --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym \
+    --ov-device GPU.0 --observation fixtures/robocasa/000000 --iters 50
+.venv/bin/python $S parity --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym --fixtures fixtures/robocasa \
+    --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz --ov-devices GPU.0 --atol 0.15
+```
+
+Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took about 3 min on this machine.
+
+**Status.** Not done yet: closed-loop RoboCasa on the new IRs, re-exports of GR-1 and LIBERO, a B390 run, and
+RLWRLD's plugin patches on the B70.
 
 ## RoboCasa success rate (OV on the B70)
 
@@ -919,6 +1059,9 @@ Observations:
 | `RLDX-1/run_scripts/export/eval_gr1_openvino.sh` | Closed-loop GR-1 Tabletop with the OV server and the reset protocol; `RECORD_DIR` for fixtures |
 | `RLDX-1/results/ov_bench/*.json` | Bench and parity reports |
 | `RLDX-1/exports/rldx11_{robocasa,gr1}_ov_a64{,_int8,_int8asym}` | RoboCasa and GR-1 IRs, VL-row rescale 1/64 (2026-11-20) |
+| `RLDX-1/exports/rldx11_robocasa_ov_a{64,128}_opt{,_int8asym}` | RoboCasa IRs with the export optimizations (2026-12-01) |
+| `RLDX-1/results/ov_opt/` | Export, quantize, bench, parity and profile logs for the export optimizations |
+| `physical-ai-studio/tmp_scripts/rldx11_ov_profile_ops.py`, `rldx11_ov_sdpa_probe.py` | GPU time per op type; which SDPA shapes the GPU plugin fuses |
 | `RLDX-1/fixtures/{libero,robocasa,gr1}`, `RLDX-1/fixtures/rldx11_*_ref_fp32.npz` | Parity fixtures (8, 33, 64) and cached fp32 references |
 | `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | LIBERO f16 and INT8 IRs, 1/16 rescale (in `/tmp`; move them out to keep them) |
 | `/tmp/ov_profile.py` | Per-layer GPU profile script (`PERF_COUNT`) |
@@ -938,7 +1081,12 @@ Accuracy:
 Latency:
 - [ ] Profile the padded INT8 IR to see where the remaining 37 ms goes (action model vs text vs vision).
 - [ ] Try INT4 (`int4_sym --group-size 128 --ratio ...`) on the text MLPs, which are bandwidth-bound.
-- [ ] Check smaller costs: `masked_scatter/NonZero` (0.77 ms), Transpose/permute (~1 ms).
+- [x] Check smaller costs: `masked_scatter/NonZero`, Transpose/permute. Removed by the RoboCasa export
+      optimizations (2026-12-01), along with fused SDPA for vision and text.
+- [ ] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) before switching evals.
+- [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
+- [ ] Try RLWRLD's plugin patches 1, 3, 4 on the B70 (source build of OpenVINO).
+- [ ] Bench the optimized IRs on the B390.
 - [ ] Test OV `ACTIVATIONS_SCALE_FACTOR` as a replacement for the manual residual rescale (needs a
       `--no-f16-safe` export).
 
