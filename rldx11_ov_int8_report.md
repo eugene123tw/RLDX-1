@@ -21,8 +21,8 @@ RoboCasa (`RLDX-1.1-FT-ROBOCASA`, full upstream protocol, 1,200 episodes, run on
 INT8 asym scores **71.8 %**, between upstream's 73.1 % `compile` and 71.4 % `any:fp8` on Thor, at
 89.1 ms per call vs 106.8 ms for f16.
 
-RoboCasa export optimizations (2026-12-01, ported from the RLWRLD OpenVINO workspace, see
-[RoboCasa export optimizations](#robocasa-export-optimizations-2026-12-01)): f16 **107.3 → 97.4 ms
+RoboCasa export optimizations (2026-12-01, ported from Chon-Ming's OpenVINO workspace, see
+[RoboCasa export optimizations from Chon-Ming](#robocasa-export-optimizations-from-chon-ming-2026-12-01)): f16 **107.3 → 97.4 ms
 (-9 %)**, INT8 asym **89.7 → 78.3 ms (-13 %)** on the B70, open-loop parity unchanged within noise.
 On the Arc B390 iGPU, INT8 asym goes **283.0 → 251.7 ms (-11 %)**, INT8 sym 279.0 → 247.9 ms (-11 %) and
 f16 395.1 → 368.7 ms (-7 %). Closed loop not re-run yet.
@@ -369,10 +369,12 @@ done
 Compare the parity output with the table above. `--torch-candidates` is left out because it needs CUDA;
 its calibration rows (torch bf16 and `any:fp8`) are already in the table.
 
-## RoboCasa export optimizations (2026-12-01)
+## RoboCasa export optimizations from Chon-Ming (2026-12-01)
 
-**Source.** RLWRLD's OpenVINO workspace for the same checkpoint
-(`RLWRLD-RLDX-1.1-ROBOCASA-main`, pinned to RLDX-1 `v1.1.0` like our `dev-1.1`). It exports two bf16 graphs
+**Source.** The optimizations in this section are Chon-Ming's; we ported them into RLDX-1 and measured them.
+They come from his OpenVINO workspace for the same checkpoint, shared with us as
+`RLWRLD-RLDX-1.1-ROBOCASA-main` (pinned to RLDX-1 `v1.1.0` like our `dev-1.1`; "RLWRLD" in the repo name is
+the model's publisher, not the author of the optimizations). It exports two bf16 graphs
 (`backbone`, `denoise`) with `torch.export`, applies its fixes as runtime monkey-patches and IR rewrites, and
 measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
 `v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead. Their IR
@@ -380,7 +382,7 @@ rewrites match node names, a fixed width (1152) and bf16 constants, so they do n
 Their OpenVINO plugin patches (`patches/ov/`) are not applied: everything below is stock pip OpenVINO
 2026.4.1.
 
-| RLWRLD item | Ours | Where |
+| Chon-Ming's workspace | Ours | Where |
 |---|---|---|
 | Export patches 2, 4, 5, 6a (needed to convert) | already in `dev-1.1`, or not needed by our `ov.convert_model` trace | — |
 | Export patch 1: `masked_scatter` → static `index_copy` | `masked_scatter_rows`: gathers each selected row by its rank, no `NonZero`; used for the image scatter and the layer-4 motion-slot insert | `layer_wrapper.py`, `adapter.py` |
@@ -432,7 +434,7 @@ float mask, and all of them fused.
 | Transpose | 4.8 ms | 4.0 ms |
 | NonZero | 4.5 ms | — |
 | MatMul (unfused attention) | 3.6 ms | — |
-| ScatterElementsUpdate | 3.2 ms | 3.2 ms (target of RLWRLD plugin patch 1) |
+| ScatterElementsUpdate | 3.2 ms | 3.2 ms (target of Chon-Ming's plugin patch 1) |
 | Crop + Split (qkv split, per-image loop) | 3.5 ms | 0.3 ms |
 | **Total device time** | **100.5 ms** | **90.1 ms** |
 
@@ -448,7 +450,7 @@ float mask, and all of them fused.
 | INT8 asym `_a128_opt_int8asym` | **78.3 ms** | 76.8 ms | -12.7 % |
 
 `--hidden-alignment 128` brings nothing in f16 and about 1 % in INT8: 64 already avoided the slow INT8
-fallback, so RLWRLD's K-pad gain was already in our baseline.
+fallback, so Chon-Ming's K-pad gain was already in our baseline.
 
 **Open-loop parity**, 32 RoboCasa fixtures vs the cached torch fp32 reference, B70 f16 precision:
 
@@ -465,17 +467,34 @@ f16 is unchanged. INT8 asym has the same mean error but a higher worst case than
 inside upstream `any:fp8` (1.34e-1 / 1.09e-3 / 0.99698). The "before" rows predate the VL-row rescale, so
 part of the INT8 max difference may come from the rescale recipe rather than these changes.
 
-**Comparison with RLWRLD's numbers.** Their breakdown (iGPU box, separate graphs, bf16 and INT8 sym, with
-their plugin patches) is not in their README, which only reports the B580:
+**Comparison with Chon-Ming's numbers.** His per-stage breakdown on the B390 iGPU (separate graphs, bf16
+and INT8, with and without his plugin patches) is not in the workspace README, which only reports the B580.
+Only the two B390 columns compare like for like; the B70 and B580 columns show the same stages on
+discrete GPUs.
 
-| | RLWRLD iGPU (backbone + denoise) | RLWRLD README, B580 (backbone) | Ours, B70 (one graph, end to end) | Ours, B390 (one graph, end to end) |
+| Column | Device | Memory | What is timed | OpenVINO |
 |---|---|---|---|---|
-| bf16 / f16 stock | 262 + 96 = 358 ms | 121.9 ms | 107.3 ms | 395.1 ms (1/16 IR, 2026-11-18) |
-| after export optimizations | 230 + 96 ≈ 326 ms (-8.9 % end to end, -12.2 % backbone) | 98.1 ms (-19.5 %) | 97.4 ms (-9.2 %) | 368.7 ms (-6.7 %) |
-| after OV plugin patches | 215 + 96 ≈ 311 ms | not in the table | not applied | not applied |
-| INT8 stock | 203.9 + 53.5 = 257.4 ms (sym) | — | 89.7 ms (asym) | 283.0 ms (asym); 279.0 ms (sym, 1/16 IR, 2026-11-18) |
-| after export optimizations | 153.8 + 53.5 ≈ 207.3 ms (-19.5 %) | — | 78.3 ms (-12.7 %) | 251.7 ms (asym, -11.1 %); 247.9 ms (sym, -11.1 %) |
-| after OV plugin patches | 137 + 53.5 = 190.5 ms | — | not applied | not applied |
+| Chon-Ming, B390 | Robinson: Panther Lake, Arc B390 iGPU (12 Xe3 cores) | shared, 9600 MT/s (about 154 GB/s if 128-bit) | `backbone` + `denoise` graphs, summed | source build `2abe4c9`; plugin patches in the last stage |
+| Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1 |
+| Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1 |
+| Chon-Ming, B580 | `arl`: Arc B580 dGPU (workspace README) | dedicated, 12 GB | `backbone` only | source build `2abe4c9` |
+
+Percentages are against the stock row of the same column.
+
+| Precision | Stage | Chon-Ming, B390 | Ours, B390 | Ours, B70 | Chon-Ming, B580 |
+|---|---|---|---|---|---|
+| bf16 / f16 | stock | 262 + 96 = 358 ms | 395.1 ms (1/16 IR, 2026-11-18) | 107.3 ms | 121.9 ms |
+| | + export optimizations | 230 + 96 = 326 ms (-8.9 %) | **368.7 ms (-6.7 %)** | **97.4 ms (-9.2 %)** | 98.1 ms (-19.5 %) |
+| | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | not applied | not applied | not reported |
+| INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | — | — |
+| | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | — | — |
+| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | not applied | — | — |
+| INT8 asym | stock | — | 283.0 ms | 89.7 ms | — |
+| | + export optimizations | — | **251.7 ms (-11.1 %)** | **78.3 ms (-12.7 %)** | — |
+| | + OV plugin patches | 197.8 ms | not applied | not applied | — |
+
+Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), INT8 sym 203.9 → 153.8 → 137 ms
+(-24.6 %, then -10.9 %). Their `denoise` does not change with either stage.
 
 - The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
   fused before.
@@ -525,14 +544,16 @@ Device time per call by op type (`/tmp/ov_prof_types.py <export> <fixture>`, mea
 - Discard the first measurement of 342.5 ms. It was taken right after the export and quantize on the
   same box, and three idle-machine runs since gave 251.7 to 251.8 ms. Bench the B390 on an idle machine:
   it shares its 30 GB of RAM with the GPU, and swap was in use after the export.
-- The remaining gap to RLWRLD's 197.8 ms (INT8 asym, all patches, Robinson with 9600 MT/s memory, bf16
+- The remaining gap to Chon-Ming's 197.8 ms (INT8 asym, all patches, Robinson with 9600 MT/s memory, bf16
   graphs) lies in the ops their plugin patches target:
   - ScatterElementsUpdate still runs the reference kernel (3 × 3.6 ms; patch 1).
   - DynamicQuantize runs as 421 separate kernels (patches 3 and 4).
   - The INT8 GEMMs take 141.6 ms (patch 5, worth about 8 % of the backbone on their box).
 - 20.5 ms of `permute_ref` Transposes remain, the largest (6.7 ms) in the motion block's
   `stss_transformation`.
-- The GPU plugin runs every SDPA here with `ocl::sdpa::opt`, not the micro kernel that patch 2 retunes.
+- Every SDPA reports `ocl::sdpa::opt` in the profile. That is the name of the SDPA implementation, which
+  holds both the generic OpenCL kernels and the XMX micro kernel that patch 2 retunes, so the profile does
+  not show which of the two ran. A kernel trace or a debug build of OpenVINO is needed to tell.
 
 **Commands.**
 
@@ -555,7 +576,7 @@ Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took 
 
 **Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Not done yet: closed-loop RoboCasa on
 the new IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
-INT8 sym parity on the optimized IR, and RLWRLD's plugin patches on the B70 and B390.
+INT8 sym parity on the optimized IR, and Chon-Ming's plugin patches on the B70 and B390.
 
 ## RoboCasa success rate (OV on the B70)
 
@@ -1245,7 +1266,7 @@ Latency:
       optimizations (2026-12-01), along with fused SDPA for vision and text.
 - [ ] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) before switching evals.
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
-- [ ] Try RLWRLD's plugin patches 1, 3, 4 on the B70 (source build of OpenVINO).
+- [ ] Try Chon-Ming's plugin patches 1, 3, 4 on the B70 (source build of OpenVINO).
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
       279.0 → 247.9 ms (-11.1 %).
