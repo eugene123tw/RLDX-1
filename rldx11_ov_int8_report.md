@@ -1,6 +1,6 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, synced with the files on disk 2026-11-23; export optimizations and the GR-1 f16 full run added 2026-12-01. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
+Date: 2026-11-18, synced with the files on disk 2026-11-23; export optimizations and the GR-1 f16 full run added 2026-12-01; GR-1 torch bf16 full run added 2026-12-03. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
 (`RLDX-1/run_scripts/export/rldx_openvino.py`), served on the Arc Pro B70 (`GPU.0`).
 
 ## TL;DR
@@ -28,9 +28,10 @@ On the Arc B390 iGPU, INT8 asym goes **283.0 → 251.7 ms (-11 %)**, INT8 sym 27
 f16 395.1 → 368.7 ms (-7 %). Closed loop not re-run yet.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
-scores **58.75 %** and OV f16 (this machine) **57.4 %**, against upstream's 60.3 % (bf16 `compile`).
-Neither gap is statistically significant (f16 vs upstream p ≈ 0.15, f16 vs INT8 p ≈ 0.5). The torch bf16
-run on the same protocol is still to do.
+scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
+`eval_gr1.sh`, A100) **58.5 %**, against upstream's reported 60.3 %. All three are within 1.4 points of each
+other and none of the gaps is significant (torch vs f16 p ≈ 0.6, torch vs INT8 p ≈ 0.9, torch vs upstream
+p ≈ 0.36): OV f16 and INT8 match torch bf16 on the same scenes.
 
 ## Setup
 
@@ -1022,8 +1023,8 @@ baseline goes to `output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep
 **Status.** Done: simulator setup, the three exports (`vl_row_scale` 1/64, 2026-11-20; our cognition-row
 peak went from 3.47e5 to 5.4e3), smoke runs with 64 fixtures from the f16 one, f16 parity (above) and a
 torch bf16 smoke run of one task and the OV f16 full run (below), all on this machine; the INT8 asym full
-run (below) on a second B70 machine. Not run yet: the torch bf16 full run, INT8 parity, latency and the
-`--no-f16-safe` export.
+run (below) on a second B70 machine; the torch bf16 full run (below) on an A100 instead of the 3090. Not
+run yet: INT8 parity, latency and the `--no-f16-safe` export.
 
 Smoke runs (episode 0 of each lane, counted from the episode videos; no NaN, inf or error in any
 `server.log`):
@@ -1160,7 +1161,8 @@ exact; it is itself a 1,200-episode sample. A two-proportion test gives:
 Neither gap is significant, and closed loop moves by a few points between identical runs (RoboCasa INT8:
 3 points). Two further signs that f16 precision is not the cause: f16 scores below INT8, which runs the same
 f16 graph plus weight quantization, and f16 open-loop parity is closer to fp32 than torch bf16 (mean
-4.8e-4 vs 1.10e-3). The torch bf16 run on the same scenes is what settles it.
+4.8e-4 vs 1.10e-3). The torch bf16 run on the same scenes settles it: 58.5 %, between f16 and INT8
+([below](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes)).
 
 By task group (INT8 asym from the previous section):
 
@@ -1229,6 +1231,110 @@ Observations:
   `PnPCupToDrawerClose`, against 3/5 and 0/4 in the f16 smoke run. Same export and seeds, again not
   bit-reproducible.
 
+### Result: torch bf16 `compile`, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_GPUS=1 CUDA_VISIBLE_DEVICES=0 bash run_scripts/eval/gr1_tabletop/eval_gr1.sh RLWRLD/RLDX-1.1-FT-GR1
+```
+
+Upstream launcher unchanged: 8 shards in turn on one NVIDIA A100-PCIE-40GB (not the 3090 of the plan),
+each with its own `run_rldx_server.py` (default runtime profile `compile`, bf16). Same protocol as the OV
+runs: seed 42, 5 lanes × 10 episodes per task, 8 actions per call, 720 steps (90 calls), uniform timesteps,
+reset protocol on (5 s settle, seed manifest). The noise stream is torch CUDA's, so episodes are comparable
+by scene, not bit for bit. Outputs are in
+`output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` (`manifest.json`:
+commit `a11cfef`, dirty tree).
+
+| | Value |
+|---|---|
+| **Success** | **58.5 % (702/1,200)** |
+| 95 % binomial interval | about ±2.8 points (55.7 % to 61.3 %) |
+| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-1.8 points) |
+| OV f16, same protocol (B70, this machine) | 57.4 % (-1.1 points vs torch) |
+| OV INT8 asym, same protocol (second B70 machine) | 58.75 % (+0.25 points vs torch) |
+| Policy calls | 66,713 (mean 55.6 per episode) |
+| Wall time | about 12 h 26 min (2026-12-02 14:38 to 2026-12-03 03:04), shards and tasks in turn |
+| Seed-manifest substitutions | 130, as expected for a full run |
+| Server errors | none (no error, exception or traceback in any `eval.log` or shard log) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| torch bf16 vs upstream (60.3 %) | -1.8 points | 0.91 | 0.36 |
+| OV f16 vs torch bf16 | -1.1 points | 0.54 | 0.59 |
+| OV INT8 asym vs torch bf16 | +0.25 points | 0.12 | 0.90 |
+
+Our own bf16 baseline also lands below upstream's 60.3 %, by about as much as the OV runs. So the 1.3 to
+2.9-point gaps between the OV runs and upstream's number come from run-to-run variation (or the
+simulator host), not from the OV export: on the same scenes, f16 and INT8 asym are within 1.1 points of
+torch bf16.
+
+By task group:
+
+| Group | Tasks | torch bf16 | OV f16 | OV INT8 asym |
+|---|---|---|---|---|
+| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 57.0 % (171/300) | 55.7 % | 60.0 % |
+| Rearrangement (`PosttrainPnPNovel*`) | 18 | 59.0 % (531/900) | 58.0 % | 58.3 % |
+
+Rearrangement by destination:
+
+| Destination | Tasks | torch bf16 | OV f16 | OV INT8 asym |
+|---|---|---|---|---|
+| Basket | 2 | 68.0 % (68/100) | 57.0 % | 65.0 % |
+| Pot | 2 | 66.0 % (66/100) | 59.0 % | 61.0 % |
+| Plate | 3 | 65.3 % (98/150) | 74.0 % | 78.0 % |
+| Cardboard box | 3 | 60.7 % (91/150) | 58.0 % | 58.7 % |
+| Bowl | 2 | 59.0 % (59/100) | 50.0 % | 54.0 % |
+| Pan | 2 | 58.0 % (58/100) | 65.0 % | 60.0 % |
+| Tiered basket | 2 | 51.0 % (51/100) | 55.0 % | 44.0 % |
+| Tiered shelf | 2 | 40.0 % (40/100) | 38.0 % | 36.0 % |
+
+Per task, sorted by torch success. Mean policy calls over all episodes and over successful ones; the
+limit is 90 calls:
+
+| Task | torch bf16 | Rate | Mean calls (all / success) | OV f16 | OV INT8 asym |
+|---|---|---|---|---|---|
+| PnPBottleToCabinetClose | 41/50 | 82 % | 52.0 / 43.6 | 34/50 | 41/50 |
+| PosttrainPnPNovelFromPlateToPlateSplitA | 41/50 | 82 % | 38.1 / 26.7 | 41/50 | 42/50 |
+| PnPCanToDrawerClose | 38/50 | 76 % | 49.8 / 37.1 | 36/50 | 39/50 |
+| PnPWineToCabinetClose | 37/50 | 74 % | 67.6 / 59.8 | 38/50 | 39/50 |
+| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 37/50 | 74 % | 42.0 / 25.1 | 29/50 | 32/50 |
+| PosttrainPnPNovelFromTrayToPotSplitA | 35/50 | 70 % | 45.7 / 26.7 | 30/50 | 31/50 |
+| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 34/50 | 68 % | 48.4 / 28.9 | 31/50 | 32/50 |
+| PosttrainPnPNovelFromPlacematToBasketSplitA | 34/50 | 68 % | 48.6 / 29.1 | 26/50 | 33/50 |
+| PosttrainPnPNovelFromPlacematToBowlSplitA | 33/50 | 66 % | 46.5 / 24.1 | 28/50 | 29/50 |
+| PosttrainPnPNovelFromCuttingboardToPotSplitA | 31/50 | 62 % | 52.0 / 28.7 | 29/50 | 30/50 |
+| PosttrainPnPNovelFromTrayToPlateSplitA | 31/50 | 62 % | 49.9 / 25.3 | 36/50 | 40/50 |
+| PosttrainPnPNovelFromCuttingboardToPanSplitA | 30/50 | 60 % | 52.5 / 27.4 | 33/50 | 30/50 |
+| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 29/50 | 58 % | 52.4 / 25.1 | 28/50 | 29/50 |
+| PosttrainPnPNovelFromPlateToPanSplitA | 28/50 | 56 % | 56.8 / 30.7 | 32/50 | 30/50 |
+| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 26/50 | 52 % | 58.7 / 29.9 | 27/50 | 23/50 |
+| PosttrainPnPNovelFromPlacematToPlateSplitA | 26/50 | 52 % | 55.7 / 24.1 | 34/50 | 35/50 |
+| PosttrainPnPNovelFromPlateToBowlSplitA | 26/50 | 52 % | 56.1 / 24.8 | 22/50 | 25/50 |
+| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 25/50 | 50 % | 57.3 / 24.6 | 30/50 | 27/50 |
+| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 25/50 | 50 % | 59.0 / 28.0 | 28/50 | 21/50 |
+| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 23/50 | 46 % | 61.7 / 28.5 | 21/50 | 19/50 |
+| PnPCupToDrawerClose | 21/50 | 42 % | 64.8 / 29.9 | 22/50 | 19/50 |
+| PnPMilkToMicrowaveClose | 21/50 | 42 % | 69.1 / 40.2 | 22/50 | 24/50 |
+| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 69.4 / 29.4 | 17/50 | 17/50 |
+| PnPPotatoToMicrowaveClose | 13/50 | 26 % | 80.3 / 52.7 | 15/50 | 18/50 |
+
+Observations:
+- All 498 failures ran to the step limit (90 calls), as in both OV runs. No episode ended early.
+- The weak tasks are the same in all three runs: potato to microwave (torch 26 %, f16 30 %, INT8 36 %),
+  `PlacematToTieredshelf` (34 % in all three), milk to microwave and `PnPCupToDrawerClose` (42 to 48 %).
+  They come from the checkpoint, not from the OV export or INT8.
+- Per task, torch is above f16 on 11 tasks, equal on 2 and below on 11; against INT8 asym, above on 11,
+  equal on 4 and below on 9. The largest per-task gaps go both ways (torch vs f16: `TrayToCardboardbox` and
+  `PlacematToBasket` +8, `PlacematToPlate` -8; torch vs INT8: `TrayToCardboardbox` +5, `PlacematToPlate` and
+  `TrayToPlate` -9), within the per-task noise (n=50, about ±14 points).
+- Plate destinations are the easiest for both OV runs (74 %, 78 %) but only third for torch (65.3 %),
+  because of `PlacematToPlate` and `TrayToPlate`. Across all 8 destinations no precision is consistently
+  ahead.
+- Per lane (scene layout seed): 142, 127, 157, 130 and 146 of 240 (52.9 % to 65.4 %). Lane 1 is again the
+  hardest (52.9 %; f16 52.1 %, INT8 52.9 %), so the lane difficulty comes from the scenes.
+- Episode 0 of every lane uses the smoke-run scenes: 4/5 on `PnPCanToDrawerClose` and 1/5 on
+  `PnPCupToDrawerClose` (torch smoke run: 1/5 on `PnPCupToDrawerClose`).
+
 ## Artifacts
 
 | Path | What |
@@ -1248,6 +1354,7 @@ Observations:
 | `/tmp/ov_prof_types.py` (B390 NUC) | GPU time per op type, per (type, kernel) and top nodes for an export and fixture (`PERF_COUNT`) |
 | Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 | `RLDX-1/output_final/gr1_tabletop/rldx11_gr1_ov_f16/` | Full-protocol GR-1 OV f16 run |
+| `RLDX-1/output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` | Full-protocol GR-1 torch bf16 `compile` run (A100, upstream `eval_gr1.sh`) |
 
 ## TODO
 
@@ -1309,7 +1416,7 @@ GR-1 Tabletop (`RLDX-1.1-FT-GR1`, requested by upstream; 24 tasks × 50 episodes
 - [ ] Open-loop parity: INT8 sym and asym.
 - [x] Full protocol, OV INT8 asym on the B70: 58.75 % (705/1,200), second machine.
 - [x] Full protocol, OV f16 on the B70: 57.4 % (689/1,200), this machine.
-- [ ] Full protocol: torch bf16 (`eval_gr1.sh`, `N_GPUS=1`) on the 3090.
+- [x] Full protocol: torch bf16 `compile` (`eval_gr1.sh`, `N_GPUS=1`): 58.5 % (702/1,200), on an A100.
 - [ ] Latency: `bench` for f16, INT8 sym and INT8 asym on the B70 (and B390), torch `compile` on the 3090,
       `benchmark_app` on the B70.
 - [ ] Same three runs on RoboCasa with the new rescale (IRs re-exported), and report both benchmarks to upstream.
