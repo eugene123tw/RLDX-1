@@ -380,8 +380,8 @@ the model's publisher, not the author of the optimizations). It exports two bf16
 measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
 `v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead. Their IR
 rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
-Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 "+ OV plugin patches" rows
-(source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
+Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 and B70 "+ OV plugin patches"
+rows (source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
 
 | Chon-Ming's workspace | Ours | Where |
 |---|---|---|
@@ -391,7 +391,7 @@ Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 "+ OV
 | IR Fix 1 + 2: fold the qkv split into the MatMul | `Qwen3VLVisionAttention.split_qkv()`: three exact q/k/v projections, applied by `export` (`--no-split-vision-qkv` to skip) | `modeling_qwen3_vl.py`, `rldx_openvino.py` |
 | IR Fix 4: boolean SDPA masks → additive | additive float mask in the text attention, and KV heads expanded instead of `enable_gqa` | `qwen3vl_execution.py` |
 | K-pad every MLP K to 128 | `--hidden-alignment 128` (we already exported with 64) | `export` flag |
-| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | B390 only: OpenVINO source build `2abe4c9` with the patches, same IRs (no re-export) | build tree via `PYTHONPATH` / `LD_LIBRARY_PATH` |
+| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | B390 and B70: OpenVINO source build `2abe4c9` with the patches, same IRs (no re-export) | build tree via `PYTHONPATH` / `LD_LIBRARY_PATH` |
 
 Every change is exact in fp32: q/k/v split 0.0, batched vs per-image attention 0.0, static scatter
 `torch.equal`, OV CPU f32 vs torch fp32 still 1.1e-3. The scatter and attention changes also run in eager
@@ -449,6 +449,13 @@ float mask, and all of them fused.
 | INT8 asym `_a64_int8asym` (before) | 89.7 ms | 88.2 ms | |
 | INT8 asym `_a64_opt_int8asym` | 79.0 ms | 77.5 ms | -11.9 % |
 | INT8 asym `_a128_opt_int8asym` | **78.3 ms** | 76.8 ms | -12.7 % |
+| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **71.8 ms** | 70.3 ms | -17.2 % vs 1/16 `_a64_int8` (86.7 ms) |
+| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **75.1 ms** | 73.6 ms | -16.3 % (-4.1 % vs `_a128_opt_int8asym`) |
+
+The two plugin-patch rows (2026-12-03, 2 × 50 calls, repeats 71.7 / 71.9 and 75.1 / 75.1 ms) run the same
+IRs on the OpenVINO source build `2abe4c9` with Chon-Ming's plugin patches. The optimized INT8 sym IR has
+not been benched on stock OpenVINO on the B70, so its row is compared with the 1/16 sym IR (2026-11-18,
+recorded observation). Sym is 3.3 ms faster than asym (B390 with the patches: 8.0 ms).
 
 `--hidden-alignment 128` brings nothing in f16 and about 1 % in INT8: 64 already avoided the slow INT8
 fallback, so Chon-Ming's K-pad gain was already in our baseline.
@@ -477,7 +484,7 @@ discrete GPUs.
 |---|---|---|---|---|
 | Chon-Ming, B390 | Robinson: Panther Lake, Arc B390 iGPU (12 Xe3 cores) | shared, 9600 MT/s (about 154 GB/s if 128-bit) | `backbone` + `denoise` graphs, summed | source build `2abe4c9`; plugin patches in the last stage |
 | Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
-| Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1 |
+| Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
 | Chon-Ming, B580 | `arl`: Arc B580 dGPU (workspace README) | dedicated, 12 GB | `backbone` only | source build `2abe4c9` |
 
 Percentages are against the stock row of the same column.
@@ -487,12 +494,12 @@ Percentages are against the stock row of the same column.
 | bf16 / f16 | stock | 262 + 96 = 358 ms | 395.1 ms (1/16 IR, 2026-11-18) | 107.3 ms | 121.9 ms |
 | | + export optimizations | 230 + 96 = 326 ms (-8.9 %) | **368.7 ms (-6.7 %)** | **97.4 ms (-9.2 %)** | 98.1 ms (-19.5 %) |
 | | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | not applied | not applied | not reported |
-| INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | — | — |
-| | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | — | — |
-| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | — | — |
+| INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | 86.7 ms (1/16 IR, 2026-11-18) | — |
+| | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | not measured | — |
+| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | **71.8 ms (-17.2 %)** | — |
 | INT8 asym | stock | — | 283.0 ms | 89.7 ms | — |
 | | + export optimizations | — | **251.7 ms (-11.1 %)** | **78.3 ms (-12.7 %)** | — |
-| | + OV plugin patches | 197.8 ms | **232.6 ms (-17.8 %)** | not applied | — |
+| | + OV plugin patches | 197.8 ms | **232.6 ms (-17.8 %)** | **75.1 ms (-16.3 %)** | — |
 
 Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), INT8 sym 203.9 → 153.8 → 137 ms
 (-24.6 %, then -10.9 %). Their `denoise` does not change with either stage.
@@ -502,8 +509,10 @@ Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), 
 - Chon-Ming's INT8 export-optimization step includes K-pad; without it, the int8 GEMMs with K = 4304 and 10928
   fall back to bf16/f16 (his `metadata.json`). Our stock IR already had `--hidden-alignment 64`, so that gain is
   in our stock number, not in our export-optimization step.
-- Their plugin patches would add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
+- Their plugin patches add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
   (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
+  Measured on the B70: INT8 asym 78.3 → 75.1 ms (-4.1 %), against -7.6 % on the B390. No B70 profile
+  with the patches yet.
 - We still use INT8 asym: INT8 sym failed the `any:fp8` bar on RoboCasa (1.50e-1 max).
 
 **Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
@@ -585,8 +594,9 @@ Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took 
 
 **Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Not done yet: closed-loop RoboCasa on
 the new IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
-INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390, and
-Chon-Ming's plugin patches on the B70.
+INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
+B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
+patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms).
 
 ## RoboCasa success rate (OV on the B70)
 
@@ -1382,7 +1392,8 @@ Latency:
       optimizations (2026-12-01), along with fused SDPA for vision and text.
 - [ ] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) before switching evals.
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
-- [ ] Try Chon-Ming's plugin patches 1, 3, 4 on the B70 (source build of OpenVINO).
+- [x] Try Chon-Ming's plugin patches on the B70 (source build `2abe4c9`): INT8 asym 78.3 → 75.1 ms
+      (-4.1 %), INT8 sym 71.8 ms.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
       279.0 → 247.9 ms (-11.1 %).
