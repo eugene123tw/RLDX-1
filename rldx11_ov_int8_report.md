@@ -380,8 +380,8 @@ the model's publisher, not the author of the optimizations). It exports two bf16
 measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
 `v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead. Their IR
 rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
-Their OpenVINO plugin patches (`patches/ov/`) are not applied: everything below is stock pip OpenVINO
-2026.4.1.
+Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 "+ OV plugin patches" rows
+(source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
 
 | Chon-Ming's workspace | Ours | Where |
 |---|---|---|
@@ -391,7 +391,7 @@ Their OpenVINO plugin patches (`patches/ov/`) are not applied: everything below 
 | IR Fix 1 + 2: fold the qkv split into the MatMul | `Qwen3VLVisionAttention.split_qkv()`: three exact q/k/v projections, applied by `export` (`--no-split-vision-qkv` to skip) | `modeling_qwen3_vl.py`, `rldx_openvino.py` |
 | IR Fix 4: boolean SDPA masks → additive | additive float mask in the text attention, and KV heads expanded instead of `enable_gqa` | `qwen3vl_execution.py` |
 | K-pad every MLP K to 128 | `--hidden-alignment 128` (we already exported with 64) | `export` flag |
-| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | not applied | — |
+| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | B390 only: OpenVINO source build `2abe4c9` with the patches, same IRs (no re-export) | build tree via `PYTHONPATH` / `LD_LIBRARY_PATH` |
 
 Every change is exact in fp32: q/k/v split 0.0, batched vs per-image attention 0.0, static scatter
 `torch.equal`, OV CPU f32 vs torch fp32 still 1.1e-3. The scatter and attention changes also run in eager
@@ -476,7 +476,7 @@ discrete GPUs.
 | Column | Device | Memory | What is timed | OpenVINO |
 |---|---|---|---|---|
 | Chon-Ming, B390 | Robinson: Panther Lake, Arc B390 iGPU (12 Xe3 cores) | shared, 9600 MT/s (about 154 GB/s if 128-bit) | `backbone` + `denoise` graphs, summed | source build `2abe4c9`; plugin patches in the last stage |
-| Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1 |
+| Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
 | Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1 |
 | Chon-Ming, B580 | `arl`: Arc B580 dGPU (workspace README) | dedicated, 12 GB | `backbone` only | source build `2abe4c9` |
 
@@ -489,10 +489,10 @@ Percentages are against the stock row of the same column.
 | | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | not applied | not applied | not reported |
 | INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | — | — |
 | | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | — | — |
-| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | not applied | — | — |
+| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | — | — |
 | INT8 asym | stock | — | 283.0 ms | 89.7 ms | — |
 | | + export optimizations | — | **251.7 ms (-11.1 %)** | **78.3 ms (-12.7 %)** | — |
-| | + OV plugin patches | 197.8 ms | not applied | not applied | — |
+| | + OV plugin patches | 197.8 ms | **232.6 ms (-17.8 %)** | not applied | — |
 
 Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), INT8 sym 203.9 → 153.8 → 137 ms
 (-24.6 %, then -10.9 %). Their `denoise` does not change with either stage.
@@ -520,6 +520,13 @@ re-measured). The optimized rows are 2 × 50 calls; f16 and INT8 sym were measur
 | INT8 sym `_a128_opt_int8sym` | **247.9 ms (-11.1 %)** | 246.4 ms | — |
 | INT8 asym `_a64_int8asym` (before, 1/16 IR) | 283.0 ms | 281.5 ms | 273.1 ms |
 | INT8 asym `_a128_opt_int8asym` | **251.7 ms (-11.1 %)** | 250.2 ms | 242.1 ms |
+| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **224.6 ms (-9.4 %)** | 223.1 ms | — |
+| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **232.6 ms (-7.6 %)** | 231.0 ms | — |
+
+The last two rows (2026-12-03, 2 × 50 calls) run the same IRs on a source build of OpenVINO at `2abe4c9`
+with Chon-Ming's plugin patches, through `PYTHONPATH`/`LD_LIBRARY_PATH` pointing at the build tree; no
+re-export. Their percentages are against the optimized rows above. Against the stock IRs: INT8 sym
+279.0 → 224.6 ms (-19.5 %), INT8 asym 283.0 → 232.6 ms (-17.8 %).
 
 - f16 gains less than INT8: -26.4 ms (-6.7 %) against about -31 ms (-11 %) for both INT8 IRs. On the
   B70 it is -9 % vs -13 %. The f16 IRs on the B390 have not been profiled, so the breakdown is unknown.
@@ -578,7 +585,8 @@ Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took 
 
 **Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Not done yet: closed-loop RoboCasa on
 the new IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
-INT8 sym parity on the optimized IR, and Chon-Ming's plugin patches on the B70 and B390.
+INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390, and
+Chon-Ming's plugin patches on the B70.
 
 ## RoboCasa success rate (OV on the B70)
 

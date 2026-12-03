@@ -15,7 +15,7 @@ Both sides measure on the same iGPU, the **Arc B390 (Xe3)** of Panther Lake. The
 | Box | Robinson (Panther Lake) | ASUS NUC, Core Ultra X7 358H (Panther Lake) |
 | GPU | Arc B390 iGPU, Xe3, 96 EUs (arch 30.0.4, from Chon-Ming's patch notes) | Arc B390 iGPU, Xe3, 96 EUs (OpenVINO: `arch=v30.0.4`) |
 | Memory | 9600 MT/s (about 154 GB/s if 128-bit) | 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) |
-| OpenVINO | source build at `2abe4c9` (+ Chon-Ming's plugin patches for the last stage) | pip 2026.4.1, no plugin patches |
+| OpenVINO | source build at `2abe4c9` (+ Chon-Ming's plugin patches for the last stage) | pip 2026.4.1; source build at `2abe4c9` + Chon-Ming's plugin patches for the last stage |
 | Graphs | `backbone` + `denoise`, bf16 weights | one graph, f16 weights |
 | Timing | per graph, summed | `get_action` end to end (includes about 1.5 ms host time) |
 
@@ -36,7 +36,8 @@ Both sides measure on the same iGPU, the **Arc B390 (Xe3)** of Panther Lake. The
    attention (`enable_gqa`) and the 5D shape the transformers SDPA wrapper produces for batched vision were
    decomposed into MatMul + Softmax + Transpose. Our text attention had never run fused, even in the original
    IR. All 93 attentions are now 4D and fused.
-3. **B390 results** (below): about -11 % for INT8 and -7 % for f16 with export optimizations only.
+3. **B390 results** (below): about -11 % for INT8 and -7 % for f16 with export optimizations only. Chon-Ming's
+   plugin patches on top (same IRs, no re-export): INT8 sym 224.6 ms (-9.4 %), INT8 asym 232.6 ms (-7.6 %).
 4. **Accuracy (B70, closed loop, IRs before these optimizations):** RoboCasa INT8 asym 71.8 % (1,200
    episodes); GR-1 INT8 asym 58.75 % and f16 57.4 % (upstream 60.3 %, gaps not significant); LIBERO INT8
    97.25 %. The optimized IRs have not been run closed loop yet.
@@ -50,10 +51,10 @@ Both sides measure on the same iGPU, the **Arc B390 (Xe3)** of Panther Lake. The
 | | + OV plugin patches | ≈ 311 ms | not applied |
 | INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms |
 | | + export optimizations | ≈ 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** |
-| | + OV plugin patches | 137 + 53.5 = 190.5 ms | not applied |
+| | + OV plugin patches | 137 + 53.5 = 190.5 ms | **224.6 ms (-9.4 %)** |
 | INT8 asym | stock | — | 283.0 ms |
 | | + export optimizations | — | **251.7 ms (-11.1 %)** |
-| | + OV plugin patches | 197.8 ms | not applied |
+| | + OV plugin patches | 197.8 ms | **232.6 ms (-7.6 %)** |
 
 Notes on the numbers:
 - Our f16 and INT8 sym "stock" rows are from 2026-11-18 (1/16 IRs) and were not re-measured. The INT8 asym
@@ -62,6 +63,9 @@ Notes on the numbers:
 - Chon-Ming's INT8 export-optimization step includes K-pad. Without it, the int8 GEMMs with K = 4304 and 10928
   fall back to bf16/f16. Our stock IR already had `--hidden-alignment 64`, so that gain is already in our stock
   number and not in our export-optimization step.
+- **With the plugin patches:** INT8 sym 190.5 ms (Chon-Ming) vs 224.6 ms (ours), INT8 asym 197.8 vs 232.6 ms;
+  both about 18 % apart. The patches gave us -9.4 % (sym) against -8.1 % for Chon-Ming (207.3 → 190.5 ms), so
+  the remaining gap comes from the stages before them.
 - **Export optimizations only, stock OpenVINO on both sides:** INT8 sym 207.3 ms (Chon-Ming) vs 247.9 ms (ours),
   a 20 % gap. At stock the gap was 8 % (257.4 vs 279.0). Robinson has about 12.5 % more memory bandwidth
   (9600 vs 8533 MT/s, if both buses are 128-bit), which roughly covers the stock gap on a bandwidth-bound
@@ -111,5 +115,5 @@ Where our INT8 asym time goes on the B390 (`PERF_COUNT`, device time 242.1 ms):
 | INT8 sym parity on the optimized IR | us |
 | Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) | us |
 | Re-export GR-1 and LIBERO with the full optimizations (export opt + plugin patches) | us |
-| Build OpenVINO with Chon-Ming's plugin patches (ScatterElementsUpdate kernel, int8 quantization fused into norms, and the oneDNN int8 GEMM tuning on the B390); measure INT8 sym and asym on the NUC and the B70 | us, with Chon-Ming's build notes |
+| Build OpenVINO with Chon-Ming's plugin patches (ScatterElementsUpdate kernel, int8 quantization fused into norms, and the oneDNN int8 GEMM tuning on the B390); measure INT8 sym and asym on the NUC and the B70 | us, with Chon-Ming's build notes (NUC done 2026-12-03; B70 and a `PERF_COUNT` profile open) |
 | Run our optimized IRs on Robinson with the same protocol as Chon-Ming's B390 numbers | Chon-Ming |
