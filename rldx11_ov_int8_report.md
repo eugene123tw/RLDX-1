@@ -498,8 +498,9 @@ Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), 
 
 - The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
   fused before.
-- Their INT8 gain is larger because their stock INT8 IR had no K-pad, so OV ran bf16 GEMMs (their README);
-  our baseline already had `--hidden-alignment 64`.
+- Chon-Ming's INT8 export-optimization step includes K-pad; without it, the int8 GEMMs with K = 4304 and 10928
+  fall back to bf16/f16 (his `metadata.json`). Our stock IR already had `--hidden-alignment 64`, so that gain is
+  in our stock number, not in our export-optimization step.
 - Their plugin patches would add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
   (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
 - We still use INT8 asym: INT8 sym failed the `any:fp8` bar on RoboCasa (1.50e-1 max).

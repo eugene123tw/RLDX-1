@@ -59,8 +59,9 @@ Notes on the numbers:
 - Our f16 and INT8 sym "stock" rows are from 2026-11-18 (1/16 IRs) and were not re-measured. The INT8 asym
   stock number from that day was 3 % above its idle re-measurement, so those two gains may be overstated by
   up to 3 points.
-- Chon-Ming's INT8 export-optimization gain is larger because the stock INT8 IR in the workspace had no K-pad:
-  OpenVINO ran those GEMMs in bf16/f16. Our stock IR already had `--hidden-alignment 64`.
+- Chon-Ming's INT8 export-optimization step includes K-pad. Without it, the int8 GEMMs with K = 4304 and 10928
+  fall back to bf16/f16. Our stock IR already had `--hidden-alignment 64`, so that gain is already in our stock
+  number and not in our export-optimization step.
 - **Export optimizations only, stock OpenVINO on both sides:** INT8 sym 207.3 ms (Chon-Ming) vs 247.9 ms (ours),
   a 20 % gap. At stock the gap was 8 % (257.4 vs 279.0). Robinson has about 12.5 % more memory bandwidth
   (9600 vs 8533 MT/s, if both buses are 128-bit), which roughly covers the stock gap on a bandwidth-bound
