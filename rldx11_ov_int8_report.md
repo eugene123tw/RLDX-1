@@ -606,7 +606,7 @@ Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), 
   with the patches yet.
 - INT8 sym failed the `any:fp8` parity bar on the 1/16 IR (1.50e-1 max), but in closed loop the optimized
   INT8 sym IR with the plugin patches scores 72.8 % on the full RoboCasa protocol, 1 point above INT8 asym
-  (see [INT8 sym, optimized IR + OV plugin patches](#result-int8-sym-optimized-ir--ov-plugin-patches-full-protocol-24-tasks--50-episodes)).
+  (see [INT8 sym, full protocol](#result-int8-sym-full-protocol-24-tasks--50-episodes)).
 
 **Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
 inference precision (device default), fixture `000000`. The INT8 asym "before" IR is the 1/16 one
@@ -779,105 +779,18 @@ For a torch baseline on the 3090, use the upstream launcher unchanged:
 environments per process, then its swap chain). `N_EPISODES` and `TASK_LIMIT` work the same way for
 smoke runs.
 
-### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
-
-> Run on a second machine with a B70. Its outputs are on that machine; in this checkout
-> `output_final/robocasa/rldx11_ov_int8asym/` holds an earlier 10-episode run.
-
-```bash
-N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
-```
-
-Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`) on the B70 (`GPU.0`), f16 inference
-precision (device default), seed 42, 5 lanes × 10 episodes per task, 16 actions per call, 720 steps
-(1,000 for `OpenDoubleDoor`). Outputs are in `output_final/robocasa/rldx11_ov_int8asym/` (`summary.csv`, and
-`simulation_results.csv`, `eval.log` and videos per task).
-
-| | Value |
-|---|---|
-| **Success** | **71.8 % (861/1,200)** |
-| 95 % binomial interval | about ±2.5 points (69.2 % to 74.3 %) |
-| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (-1.3 points), 71.4 % `any:fp8` (+0.4 points); README 72.3 % |
-| Policy calls | 30,560 (mean 25.5 per episode) |
-| Wall time | about 4 h 12 min (19:18 to 23:31), `MAX_PARALLEL=4` |
-| Server errors / rejected requests | none (no error or traceback in `server.log` or any `eval.log`) |
-
-INT8 asym on the B70 reproduces upstream on the full protocol. 71.8 % falls between upstream's `compile`
-and `any:fp8` scores and is closest to `any:fp8`, the W8A8 preset it is meant to match. All three upstream
-numbers are inside the interval. A 1.3-point gap to `compile` is too small to resolve with 1,200 episodes.
-Upstream ran 5 environments per process, while this run used batch 1 per lane. Both setups use the
-same 1,200 scenes.
-
-By task family:
-
-| Family | Tasks | Success |
-|---|---|---|
-| Drawer (open/close) | 2 | 95.0 % (95/100) |
-| Sink (faucet on/off, spout) | 3 | 94.7 % (142/150) |
-| Microwave (on/off) | 2 | 90.0 % (90/100) |
-| Doors (open/close, single/double) | 4 | 85.5 % (171/200) |
-| Coffee (setup mug, serve mug, press button) | 3 | 74.7 % (112/150) |
-| Pick and place | 8 | 55.0 % (220/400) |
-| Stove (on/off) | 2 | 31.0 % (31/100) |
-
-Per task, sorted by success. The mean policy calls are given over all episodes and over successful
-ones. The limit is 45 calls, or 63 for `OpenDoubleDoor`:
-
-| Task | Success | Rate | Mean calls (all / success) |
-|---|---|---|---|
-| CloseDrawer | 50/50 | 100 % | 12.1 / 12.1 |
-| TurnOffMicrowave | 50/50 | 100 % | 14.8 / 14.8 |
-| CloseSingleDoor | 49/50 | 98 % | 16.9 / 16.3 |
-| CoffeePressButton | 49/50 | 98 % | 8.8 / 8.1 |
-| TurnSinkSpout | 49/50 | 98 % | 9.3 / 8.6 |
-| TurnOffSinkFaucet | 47/50 | 94 % | 15.4 / 13.5 |
-| TurnOnSinkFaucet | 46/50 | 92 % | 17.8 / 15.4 |
-| OpenDrawer | 45/50 | 90 % | 16.6 / 13.5 |
-| CloseDoubleDoor | 44/50 | 88 % | 26.8 / 24.3 |
-| CoffeeServeMug | 42/50 | 84 % | 24.4 / 20.5 |
-| PnPCounterToSink | 42/50 | 84 % | 28.9 / 25.9 |
-| OpenDoubleDoor | 40/50 | 80 % | 48.0 / 44.2 |
-| TurnOnMicrowave | 40/50 | 80 % | 21.2 / 15.2 |
-| OpenSingleDoor | 38/50 | 76 % | 23.4 / 16.6 |
-| PnPSinkToCounter | 37/50 | 74 % | 24.1 / 16.8 |
-| PnPStoveToCounter | 34/50 | 68 % | 25.9 / 17.0 |
-| PnPCounterToCab | 28/50 | 56 % | 28.3 / 15.2 |
-| PnPCounterToStove | 26/50 | 52 % | 33.3 / 22.5 |
-| CoffeeSetupMug | 21/50 | 42 % | 33.0 / 16.5 |
-| PnPCabToCounter | 19/50 | 38 % | 35.6 / 20.3 |
-| TurnOnStove | 19/50 | 38 % | 33.5 / 14.7 |
-| PnPMicrowaveToCounter | 18/50 | 36 % | 36.0 / 20.1 |
-| PnPCounterToMicrowave | 16/50 | 32 % | 39.4 / 27.6 |
-| TurnOffStove | 12/50 | 24 % | 37.6 / 14.1 |
-
-Observations:
-- All 339 failures ran to the step limit. No episode ended early, and nothing crashed or errored on the
-  server.
-- The stove is the weakest family: `TurnOffStove` 24 %, `TurnOnStove` 38 %. A successful stove episode is
-  short (about 14 calls), and every failure times out. The policy either turns the knob quickly or never
-  does.
-- Microwave pick and place is also weak (`PnPCounterToMicrowave` 32 %, `PnPMicrowaveToCounter` 36 %).
-  Pick and place overall is 55.0 %.
-- Per lane (scene layout seed), success ranges from 166/240 (69.2 %, lane 3) to 177/240 (73.8 %, lane 2).
-  This spread is within the per-lane noise (about ±5.7 points).
-- Episodes 0 and 1 of every lane use the same seeds as an earlier 10-episode run. Here they scored 182/240
-  (75.8 %), against 175/240 (72.9 %) then, with the same export, seeds and protocol. So the closed loop
-  is not bit-reproducible across runs. Differences of a few points between runs are expected.
-- This run alone cannot say whether the stove and microwave weakness comes from INT8 or from the
-  checkpoint. That needs the f16 run (or torch) on the same protocol.
-
-### Result: INT8 sym, optimized IR + OV plugin patches, full protocol (24 tasks × 50 episodes)
+### Result: INT8 sym, full protocol (24 tasks × 50 episodes)
 
 ```bash
 N_EPISODES=50 bash $R rldx11_ov_a128_opt_int8sym exports/rldx11_robocasa_ov_a128_opt_int8sym GPU.0
 ```
 
-Export `exports/rldx11_robocasa_ov_a128_opt_int8sym` (`int8_sym`, VL-row rescale 1/64,
+Export `exports/rldx11_robocasa_ov_a128_opt_int8sym` (`int8_sym`, `vl_row_scale` 1/64,
 `--hidden-alignment 128`, export optimizations) on the B70 (`GPU.0`) of this machine, served by the
 OpenVINO source build `2abe4c9` with Chon-Ming's plugin patches: the 71.8 ms configuration of
 [RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01). f16 inference
-precision (device default), same protocol as the INT8 asym runs: seed 42, 5 lanes × 10 episodes per task,
-16 actions per call, 720 steps (1,000 for `OpenDoubleDoor`). Outputs are in
+precision (device default), seed 42, 5 lanes × 10 episodes per task, 16 actions per call, 720 steps
+(1,000 for `OpenDoubleDoor`), `MAX_PARALLEL=4`. Outputs are in
 `output_final/robocasa/rldx11_ov_a128_opt_int8sym/`.
 
 | | Value |
@@ -885,72 +798,167 @@ precision (device default), same protocol as the INT8 asym runs: seed 42, 5 lane
 | **Success** | **72.75 % (873/1,200)** |
 | 95 % binomial interval | about ±2.5 points (70.2 % to 75.3 %) |
 | Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (-0.35 points), 71.4 % `any:fp8` (+1.35 points); README 72.3 % |
-| OV INT8 asym, unoptimized `_a64` IR, stock OpenVINO (second B70 machine) | 71.8 % (+0.95 points) |
+| Policy calls | 30,095 (mean 25.1 per episode) |
+| Wall time | about 4 h 42 min (2026-12-03, 18:36 to 23:18) |
 | Server errors | none (no error, traceback, NaN or inf in `server.log`) |
 
 | Comparison | Gap | z | p (two-sided) |
 |---|---|---|---|
-| INT8 sym (this run) vs upstream `compile` (73.1 %) | -0.35 points | 0.19 | 0.85 |
+| INT8 sym vs upstream `compile` (73.1 %) | -0.35 points | 0.19 | 0.85 |
 | INT8 sym vs upstream `any:fp8` (71.4 %) | +1.35 points | 0.74 | 0.46 |
-| INT8 sym vs OV INT8 asym `_a64` (71.8 %) | +0.95 points | 0.55 | 0.58 |
 
-The fastest B70 configuration in this report reproduces upstream on the full protocol. This run changes
-several things at once against the INT8 asym run (sym weights, export optimizations, alignment 128, the
-plugin patches, and a different machine), so it cannot attribute effects to any one of them; it shows
-that together they cost no measurable accuracy. INT8 sym failed the `any:fp8` open-loop bar on the 1/16 IR
-(1.50e-1 max); its parity on this IR has not been checked, but closed loop shows no loss.
+The fastest B70 configuration in this report reproduces upstream on the full protocol. 72.75 % is
+0.35 points below `compile` and above `any:fp8`; all three upstream numbers are inside the interval.
+INT8 sym failed the `any:fp8` open-loop bar on the 1/16 IR (1.50e-1 max); its parity on this IR has not
+been checked, but closed loop shows no loss.
 
-By task family (INT8 asym from the previous section):
+By task family:
 
-| Family | Tasks | INT8 sym, optimized + patches | INT8 asym `_a64` |
+| Family | Tasks | INT8 sym |
+|---|---|---|
+| Drawer (open/close) | 2 | 94.0 % (94/100) |
+| Sink (faucet on/off, spout) | 3 | 94.0 % (141/150) |
+| Microwave (on/off) | 2 | 91.0 % (91/100) |
+| Doors (open/close, single/double) | 4 | 87.5 % (175/200) |
+| Coffee (setup mug, serve mug, press button) | 3 | 76.7 % (115/150) |
+| Pick and place | 8 | 54.75 % (219/400) |
+| Stove (on/off) | 2 | 38.0 % (38/100) |
+
+Per task, sorted by INT8 sym success. Mean policy calls over all episodes and over successful ones; the
+limit is 45 calls, or 63 for `OpenDoubleDoor`:
+
+| Task | INT8 sym | Rate | Mean calls (all / success) |
 |---|---|---|---|
-| Drawer (open/close) | 2 | 94.0 % (94/100) | 95.0 % |
-| Sink (faucet on/off, spout) | 3 | 94.0 % (141/150) | 94.7 % |
-| Microwave (on/off) | 2 | 91.0 % (91/100) | 90.0 % |
-| Doors (open/close, single/double) | 4 | 87.5 % (175/200) | 85.5 % |
-| Coffee (setup mug, serve mug, press button) | 3 | 76.7 % (115/150) | 74.7 % |
-| Pick and place | 8 | 54.75 % (219/400) | 55.0 % |
-| Stove (on/off) | 2 | 38.0 % (38/100) | 31.0 % |
-
-Per task, sorted by INT8 sym success:
-
-| Task | INT8 sym | Rate | INT8 asym `_a64` |
-|---|---|---|---|
-| CloseDrawer | 50/50 | 100 % | 50/50 |
-| CloseSingleDoor | 50/50 | 100 % | 49/50 |
-| CoffeePressButton | 49/50 | 98 % | 49/50 |
-| TurnOffMicrowave | 49/50 | 98 % | 50/50 |
-| TurnOnSinkFaucet | 48/50 | 96 % | 46/50 |
-| TurnOffSinkFaucet | 47/50 | 94 % | 47/50 |
-| TurnSinkSpout | 46/50 | 92 % | 49/50 |
-| OpenDoubleDoor | 44/50 | 88 % | 40/50 |
-| OpenDrawer | 44/50 | 88 % | 45/50 |
-| CloseDoubleDoor | 43/50 | 86 % | 44/50 |
-| TurnOnMicrowave | 42/50 | 84 % | 40/50 |
-| CoffeeServeMug | 40/50 | 80 % | 42/50 |
-| PnPSinkToCounter | 39/50 | 78 % | 37/50 |
-| OpenSingleDoor | 38/50 | 76 % | 38/50 |
-| PnPCounterToSink | 36/50 | 72 % | 42/50 |
-| PnPCounterToStove | 33/50 | 66 % | 26/50 |
-| PnPStoveToCounter | 31/50 | 62 % | 34/50 |
-| PnPCounterToCab | 29/50 | 58 % | 28/50 |
-| CoffeeSetupMug | 26/50 | 52 % | 21/50 |
-| PnPCabToCounter | 22/50 | 44 % | 19/50 |
-| TurnOnStove | 22/50 | 44 % | 19/50 |
-| PnPMicrowaveToCounter | 17/50 | 34 % | 18/50 |
-| TurnOffStove | 16/50 | 32 % | 12/50 |
-| PnPCounterToMicrowave | 12/50 | 24 % | 16/50 |
+| CloseDrawer | 50/50 | 100 % | 12.2 / 12.2 |
+| CloseSingleDoor | 50/50 | 100 % | 17.2 / 17.2 |
+| CoffeePressButton | 49/50 | 98 % | 8.5 / 7.7 |
+| TurnOffMicrowave | 49/50 | 98 % | 14.6 / 14.0 |
+| TurnOnSinkFaucet | 48/50 | 96 % | 16.4 / 15.2 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 14.2 / 12.2 |
+| TurnSinkSpout | 46/50 | 92 % | 11.2 / 8.2 |
+| OpenDoubleDoor | 44/50 | 88 % | 46.7 / 44.5 |
+| OpenDrawer | 44/50 | 88 % | 17.3 / 13.5 |
+| CloseDoubleDoor | 43/50 | 86 % | 27.4 / 24.6 |
+| TurnOnMicrowave | 42/50 | 84 % | 18.9 / 14.0 |
+| CoffeeServeMug | 40/50 | 80 % | 26.0 / 21.3 |
+| PnPSinkToCounter | 39/50 | 78 % | 22.8 / 16.6 |
+| OpenSingleDoor | 38/50 | 76 % | 24.1 / 17.4 |
+| PnPCounterToSink | 36/50 | 72 % | 30.3 / 24.6 |
+| PnPCounterToStove | 33/50 | 66 % | 29.7 / 21.8 |
+| PnPStoveToCounter | 31/50 | 62 % | 27.6 / 16.9 |
+| PnPCounterToCab | 29/50 | 58 % | 27.8 / 15.3 |
+| CoffeeSetupMug | 26/50 | 52 % | 30.2 / 16.6 |
+| PnPCabToCounter | 22/50 | 44 % | 35.5 / 23.3 |
+| TurnOnStove | 22/50 | 44 % | 31.1 / 13.3 |
+| PnPMicrowaveToCounter | 17/50 | 34 % | 36.6 / 20.4 |
+| TurnOffStove | 16/50 | 32 % | 35.1 / 14.0 |
+| PnPCounterToMicrowave | 12/50 | 24 % | 40.6 / 26.8 |
 
 Observations:
-- The weak tasks are the same as in the INT8 asym run: the stove (`TurnOffStove` 32 %, `TurnOnStove`
-  44 %), microwave pick and place (`PnPCounterToMicrowave` 24 %, `PnPMicrowaveToCounter` 34 %) and
-  `PnPCabToCounter` (44 %). Two different INT8 IRs agree on them, which points at the checkpoint; an f16 or
+- All 327 failures ran to the step limit. No episode ended early, and nothing crashed or errored on the
+  server.
+- The stove is the weakest family: `TurnOffStove` 32 %, `TurnOnStove` 44 %. A successful stove episode is
+  short (about 14 calls), and every failure times out.
+- Microwave pick and place is also weak (`PnPCounterToMicrowave` 24 %, `PnPMicrowaveToCounter` 34 %), as is
+  `PnPCabToCounter` (44 %). Pick and place overall is 54.75 %.
+- Per lane (scene layout seed), success ranges from 163/240 (67.9 %, lane 3) to 190/240 (79.2 %, lane 1).
+- This run alone cannot say whether the stove and microwave weakness comes from INT8 or from the
+  checkpoint. That needs an f16 or torch run on the same protocol.
+
+### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
+
+> Run on a second machine with a B70. Its outputs are on that machine, not in this checkout.
+
+```bash
+N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
+```
+
+Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`, `--hidden-alignment 64`, no export
+optimizations) on the B70 (`GPU.0`) of a second machine, stock OpenVINO, f16 inference precision (device
+default). Same protocol as the INT8 sym run: seed 42, 5 lanes × 10 episodes per task, 16 actions per call,
+720 steps (1,000 for `OpenDoubleDoor`), `MAX_PARALLEL=4`. Outputs are in
+`output_final/robocasa/rldx11_ov_int8asym/`.
+
+| | Value |
+|---|---|
+| **Success** | **71.75 % (861/1,200)** |
+| 95 % binomial interval | about ±2.5 points (69.2 % to 74.3 %) |
+| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (-1.35 points), 71.4 % `any:fp8` (+0.35 points); README 72.3 % |
+| OV INT8 sym, optimized IR + plugin patches (this machine) | 72.75 % (-1.0 points) |
+| Policy calls | 30,560 (mean 25.5 per episode) |
+| Wall time | about 4 h 12 min (19:18 to 23:31) |
+| Server errors | none (no error or traceback in `server.log` or any `eval.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| INT8 asym vs upstream `compile` (73.1 %) | -1.35 points | 0.74 | 0.46 |
+| INT8 asym vs upstream `any:fp8` (71.4 %) | +0.35 points | 0.19 | 0.85 |
+| INT8 asym vs OV INT8 sym (72.75 %) | -1.0 points | 0.55 | 0.58 |
+
+INT8 asym also reproduces upstream on the full protocol. 71.75 % falls between upstream's `compile` and
+`any:fp8` scores and is closest to `any:fp8`, the W8A8 preset it is meant to match; all three upstream
+numbers are inside the interval. Upstream ran 5 environments per process, while the OV runs use batch 1
+per lane; both setups use the same 1,200 scenes. Against the INT8 sym run, several things change at once
+(asym weights, no export optimizations, alignment 64, no plugin patches, and a different machine), so the
+1-point gap cannot be attributed to any one of them; together they cost no measurable accuracy.
+
+By task family:
+
+| Family | Tasks | INT8 asym | INT8 sym |
+|---|---|---|---|
+| Drawer (open/close) | 2 | 95.0 % (95/100) | 94.0 % |
+| Sink (faucet on/off, spout) | 3 | 94.7 % (142/150) | 94.0 % |
+| Microwave (on/off) | 2 | 90.0 % (90/100) | 91.0 % |
+| Doors (open/close, single/double) | 4 | 85.5 % (171/200) | 87.5 % |
+| Coffee (setup mug, serve mug, press button) | 3 | 74.7 % (112/150) | 76.7 % |
+| Pick and place | 8 | 55.0 % (220/400) | 54.75 % |
+| Stove (on/off) | 2 | 31.0 % (31/100) | 38.0 % |
+
+Per task, sorted by INT8 asym success. Mean policy calls over all episodes and over successful ones; the
+limit is 45 calls, or 63 for `OpenDoubleDoor`:
+
+| Task | INT8 asym | Rate | Mean calls (all / success) | INT8 sym |
+|---|---|---|---|---|
+| CloseDrawer | 50/50 | 100 % | 12.1 / 12.1 | 50/50 |
+| TurnOffMicrowave | 50/50 | 100 % | 14.8 / 14.8 | 49/50 |
+| CloseSingleDoor | 49/50 | 98 % | 16.9 / 16.3 | 50/50 |
+| CoffeePressButton | 49/50 | 98 % | 8.8 / 8.1 | 49/50 |
+| TurnSinkSpout | 49/50 | 98 % | 9.3 / 8.6 | 46/50 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 15.4 / 13.5 | 47/50 |
+| TurnOnSinkFaucet | 46/50 | 92 % | 17.8 / 15.4 | 48/50 |
+| OpenDrawer | 45/50 | 90 % | 16.6 / 13.5 | 44/50 |
+| CloseDoubleDoor | 44/50 | 88 % | 26.8 / 24.3 | 43/50 |
+| CoffeeServeMug | 42/50 | 84 % | 24.4 / 20.5 | 40/50 |
+| PnPCounterToSink | 42/50 | 84 % | 28.9 / 25.9 | 36/50 |
+| OpenDoubleDoor | 40/50 | 80 % | 48.0 / 44.2 | 44/50 |
+| TurnOnMicrowave | 40/50 | 80 % | 21.2 / 15.2 | 42/50 |
+| OpenSingleDoor | 38/50 | 76 % | 23.4 / 16.6 | 38/50 |
+| PnPSinkToCounter | 37/50 | 74 % | 24.1 / 16.8 | 39/50 |
+| PnPStoveToCounter | 34/50 | 68 % | 25.9 / 17.0 | 31/50 |
+| PnPCounterToCab | 28/50 | 56 % | 28.3 / 15.2 | 29/50 |
+| PnPCounterToStove | 26/50 | 52 % | 33.3 / 22.5 | 33/50 |
+| CoffeeSetupMug | 21/50 | 42 % | 33.0 / 16.5 | 26/50 |
+| PnPCabToCounter | 19/50 | 38 % | 35.6 / 20.3 | 22/50 |
+| TurnOnStove | 19/50 | 38 % | 33.5 / 14.7 | 22/50 |
+| PnPMicrowaveToCounter | 18/50 | 36 % | 36.0 / 20.1 | 17/50 |
+| PnPCounterToMicrowave | 16/50 | 32 % | 39.4 / 27.6 | 12/50 |
+| TurnOffStove | 12/50 | 24 % | 37.6 / 14.1 | 16/50 |
+
+Observations:
+- All 339 failures ran to the step limit. No episode ended early, and nothing crashed or errored on the
+  server.
+- The weak tasks are the same as for INT8 sym: the stove (`TurnOffStove` 24 %, `TurnOnStove` 38 %),
+  microwave pick and place (`PnPCounterToMicrowave` 32 %, `PnPMicrowaveToCounter` 36 %) and
+  `PnPCabToCounter` (38 %). Two different INT8 IRs agree on them, which points at the checkpoint; an f16 or
   torch run on the same protocol is still needed to confirm.
-- Per task, sym is above asym on 11 tasks, equal on 4 and below on 9. The largest gaps go both ways
-  (`PnPCounterToStove` +7, `CoffeeSetupMug` +5, `PnPCounterToSink` -6), within the per-task noise (n=50,
-  about ±13 points).
-- Every family is within 2 points of the asym run except the stove (+7 points, n=100), which is the
-  family with the most run-to-run spread already (60 % vs 31 % between the asym 10- and 50-episode runs).
+- Per task, asym is above sym on 9 tasks, equal on 4 and below on 11. The largest gaps go both ways
+  (`PnPCounterToStove` -7, `CoffeeSetupMug` -5, `PnPCounterToSink` +6), within the per-task noise (n=50,
+  about ±13 points). Every family is within 2 points of INT8 sym except the stove (-7 points, n=100).
+- Per lane (scene layout seed), success ranges from 166/240 (69.2 %, lane 3) to 177/240 (73.8 %, lane 2).
+  Lane 3 is also the hardest for INT8 sym (67.9 %).
+- Episodes 0 and 1 of every lane use the same seeds as an earlier 10-episode run. Here they scored 182/240
+  (75.8 %), against 175/240 (72.9 %) then, with the same export, seeds and protocol. So the closed loop
+  is not bit-reproducible across runs. Differences of a few points between runs are expected.
 
 ## f16 overflow: upstream's fix
 
@@ -1164,6 +1172,103 @@ Smoke runs (episode 0 of each lane, counted from the episode videos; no NaN, inf
 
 Five episodes per task say nothing about precision.
 
+### Result: OV f16, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_EPISODES=50 bash $R rldx11_gr1_ov_f16 exports/rldx11_gr1_ov_a64 GPU.0
+```
+
+Export `exports/rldx11_gr1_ov_a64` (FP16 weights, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of this
+machine, f16 inference precision (device default), seed 42, 5 lanes × 10 episodes per task, 8 actions per
+call, 720 steps (90 calls), uniform timesteps, reset protocol on (5 s settle, seed manifest),
+`MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_f16/`.
+
+| | Value |
+|---|---|
+| **Success** | **57.4 % (689/1,200)** |
+| 95 % binomial interval | about ±2.8 points (54.6 % to 60.2 %) |
+| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-2.9 points) |
+| Policy calls | 67,937 (mean 56.6 per episode) |
+| Wall time | about 3 h 42 min (2026-11-25, 18:34 to 22:16) |
+| Seed-manifest substitutions | 130, as expected for a full run |
+| Server errors | none (no error, traceback, NaN or inf in `server.log` or any `eval.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| OV f16 vs upstream bf16 (60.3 %) | -2.9 points | 1.43 | 0.15 |
+
+OV f16 is in range, but at the low edge. Upstream's 60.3 % sits 0.1 point above the interval, so the
+strict "inside each other's interval" reading is borderline. That reading treats upstream's number as
+exact; it is itself a 1,200-episode sample, and the two-proportion test above finds no significant gap.
+Closed loop also moves by a few points between identical runs (RoboCasa INT8 asym: 3 points). f16
+open-loop parity is closer to fp32 than torch bf16 (mean 4.8e-4 vs 1.10e-3), so f16 precision is not the
+likely cause. The torch bf16 run on the same scenes settles it: 58.5 %, 1.1 points above f16
+([below](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes)). The checkpoint with the largest
+f16 overflow (385k) runs 1,200 episodes in f16 with no NaN, so the VL-row rescale holds in closed loop.
+
+By task group:
+
+| Group | Tasks | OV f16 |
+|---|---|---|
+| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 55.7 % (167/300) |
+| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.0 % (522/900) |
+
+Rearrangement by destination:
+
+| Destination | Tasks | OV f16 |
+|---|---|---|
+| Plate | 3 | 74.0 % (111/150) |
+| Pan | 2 | 65.0 % (65/100) |
+| Pot | 2 | 59.0 % (59/100) |
+| Cardboard box | 3 | 58.0 % (87/150) |
+| Basket | 2 | 57.0 % (57/100) |
+| Tiered basket | 2 | 55.0 % (55/100) |
+| Bowl | 2 | 50.0 % (50/100) |
+| Tiered shelf | 2 | 38.0 % (38/100) |
+
+Per task, sorted by OV f16 success. Mean policy calls over all episodes and over successful ones; the
+limit is 90 calls:
+
+| Task | OV f16 | Rate | Mean calls (all / success) |
+|---|---|---|---|
+| PosttrainPnPNovelFromPlateToPlateSplitA | 41/50 | 82 % | 36.3 / 24.5 |
+| PnPWineToCabinetClose | 38/50 | 76 % | 68.2 / 61.3 |
+| PnPCanToDrawerClose | 36/50 | 72 % | 52.3 / 37.6 |
+| PosttrainPnPNovelFromTrayToPlateSplitA | 36/50 | 72 % | 46.0 / 28.9 |
+| PnPBottleToCabinetClose | 34/50 | 68 % | 58.1 / 43.1 |
+| PosttrainPnPNovelFromPlacematToPlateSplitA | 34/50 | 68 % | 45.4 / 24.4 |
+| PosttrainPnPNovelFromCuttingboardToPanSplitA | 33/50 | 66 % | 49.1 / 28.0 |
+| PosttrainPnPNovelFromPlateToPanSplitA | 32/50 | 64 % | 50.3 / 28.0 |
+| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 31/50 | 62 % | 51.9 / 28.6 |
+| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 30/50 | 60 % | 51.0 / 25.0 |
+| PosttrainPnPNovelFromTrayToPotSplitA | 30/50 | 60 % | 52.1 / 26.9 |
+| PosttrainPnPNovelFromCuttingboardToPotSplitA | 29/50 | 58 % | 51.5 / 23.7 |
+| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 29/50 | 58 % | 52.3 / 24.9 |
+| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 28/50 | 56 % | 54.9 / 27.2 |
+| PosttrainPnPNovelFromPlacematToBowlSplitA | 28/50 | 56 % | 54.9 / 27.3 |
+| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 28/50 | 56 % | 56.3 / 29.9 |
+| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 27/50 | 54 % | 58.9 / 32.4 |
+| PosttrainPnPNovelFromPlacematToBasketSplitA | 26/50 | 52 % | 60.3 / 32.9 |
+| PnPCupToDrawerClose | 22/50 | 44 % | 62.4 / 27.3 |
+| PnPMilkToMicrowaveClose | 22/50 | 44 % | 68.6 / 41.4 |
+| PosttrainPnPNovelFromPlateToBowlSplitA | 22/50 | 44 % | 62.9 / 28.4 |
+| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 21/50 | 42 % | 65.1 / 30.7 |
+| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 70.2 / 31.8 |
+| PnPPotatoToMicrowaveClose | 15/50 | 30 % | 79.6 / 55.3 |
+
+Observations:
+- All 511 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
+  errored on the server.
+- The weak spots are tiered shelf destinations (38 %), the microwave tasks (milk 44 %, potato 30 %) and
+  `PnPCupToDrawerClose` (44 %). Plate destinations are the easiest (74 %).
+- Per lane (scene layout seed), success ranges from 125/240 (52.1 %, lane 1) to 146/240 (60.8 %, lanes 2
+  and 4).
+- Episode 0 of every lane uses the smoke-run scenes: 3/5 on `PnPCanToDrawerClose` and 1/5 on
+  `PnPCupToDrawerClose`, against 3/5 and 0/4 in the f16 smoke run. Same export and seeds, again not
+  bit-reproducible.
+- This run alone cannot say whether the weak tasks come from the checkpoint. That needs the INT8 asym and
+  torch bf16 runs on the same protocol (below).
+
 ### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
 
 > Run on a second machine with a B70. Its outputs are on that machine, not in this checkout.
@@ -1172,190 +1277,96 @@ Five episodes per task say nothing about precision.
 N_EPISODES=50 bash $R rldx11_gr1_ov_int8asym exports/rldx11_gr1_ov_a64_int8asym GPU.0
 ```
 
-Export `exports/rldx11_gr1_ov_a64_int8asym` (`int8_asym`, `vl_row_scale` 1/64) on the B70 (`GPU.0`), f16
-inference precision (device default), seed 42, 5 lanes × 10 episodes per task, 8 actions per call,
-720 steps (90 calls), uniform timesteps, reset protocol on (5 s settle, seed manifest), `MAX_PARALLEL=4`.
-Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/`.
+Export `exports/rldx11_gr1_ov_a64_int8asym` (`int8_asym`, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of a
+second machine, f16 inference precision (device default). Same protocol as the OV f16 run: seed 42, 5 lanes
+× 10 episodes per task, 8 actions per call, 720 steps (90 calls), uniform timesteps, reset protocol on (same
+seed-manifest hash), `MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/`.
 
 | | Value |
 |---|---|
 | **Success** | **58.75 % (705/1,200)** |
 | 95 % binomial interval | about ±2.8 points (56.0 % to 61.5 %) |
 | Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-1.55 points) |
+| OV f16, same protocol (B70, this machine) | 57.4 % (+1.35 points) |
 | Policy calls | 66,931 (mean 55.8 per episode) |
-| Wall time | about 3 h 47 min (17:16 to 21:03), `MAX_PARALLEL=4` |
+| Wall time | about 3 h 47 min (17:16 to 21:03) |
 | Seed-manifest substitutions | 130, as expected for a full run |
-| Server errors / rejected requests | none (no error or traceback in `server.log` or any `eval.log`) |
+| Server errors | none (no error or traceback in `server.log` or any `eval.log`) |
 
-INT8 asym is 1.55 points below upstream's 60.3 %. Upstream's number is inside the interval, so the gap
-is not resolvable at 1,200 episodes. This is the checkpoint with the largest f16 overflow (385k), and
-the run had no NaN-driven failures: every episode either succeeded or ran to the step limit.
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| OV INT8 asym vs upstream bf16 (60.3 %) | -1.55 points | 0.77 | 0.44 |
+| OV INT8 asym vs OV f16 (57.4 %) | +1.35 points | 0.66 | 0.51 |
+
+INT8 asym is 1.55 points below upstream's 60.3 % and 1.35 points above OV f16; neither gap is
+significant. INT8 runs the same f16 graph plus weight quantization, so scoring above f16 means weight
+quantization costs no measurable accuracy here. As with f16, the run had no NaN-driven failures: every
+episode either succeeded or ran to the step limit.
 
 By task group:
 
-| Group | Tasks | Success |
-|---|---|---|
-| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 60.0 % (180/300) |
-| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.3 % (525/900) |
+| Group | Tasks | OV INT8 asym | OV f16 |
+|---|---|---|---|
+| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 60.0 % (180/300) | 55.7 % |
+| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.3 % (525/900) | 58.0 % |
 
 Rearrangement by destination:
 
-| Destination | Tasks | Success |
-|---|---|---|
-| Plate | 3 | 78.0 % (117/150) |
-| Basket | 2 | 65.0 % (65/100) |
-| Pot | 2 | 61.0 % (61/100) |
-| Pan | 2 | 60.0 % (60/100) |
-| Cardboard box | 3 | 58.7 % (88/150) |
-| Bowl | 2 | 54.0 % (54/100) |
-| Tiered basket | 2 | 44.0 % (44/100) |
-| Tiered shelf | 2 | 36.0 % (36/100) |
-
-Per task, sorted by success. The mean policy calls are given over all episodes and over successful
-ones. The limit is 90 calls:
-
-| Task | Success | Rate | Mean calls (all / success) |
+| Destination | Tasks | OV INT8 asym | OV f16 |
 |---|---|---|---|
-| PosttrainPnPNovelFromPlateToPlateSplitA | 42/50 | 84 % | 36.4 / 26.2 |
-| PnPBottleToCabinetClose | 41/50 | 82 % | 52.3 / 44.0 |
-| PosttrainPnPNovelFromTrayToPlateSplitA | 40/50 | 80 % | 39.9 / 27.4 |
-| PnPCanToDrawerClose | 39/50 | 78 % | 49.1 / 37.6 |
-| PnPWineToCabinetClose | 39/50 | 78 % | 66.3 / 59.7 |
-| PosttrainPnPNovelFromPlacematToPlateSplitA | 35/50 | 70 % | 44.0 / 24.3 |
-| PosttrainPnPNovelFromPlacematToBasketSplitA | 33/50 | 66 % | 52.5 / 33.2 |
-| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 32/50 | 64 % | 51.9 / 30.5 |
-| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 32/50 | 64 % | 48.1 / 24.6 |
-| PosttrainPnPNovelFromTrayToPotSplitA | 31/50 | 62 % | 50.0 / 25.5 |
-| PosttrainPnPNovelFromCuttingboardToPanSplitA | 30/50 | 60 % | 51.5 / 25.8 |
-| PosttrainPnPNovelFromCuttingboardToPotSplitA | 30/50 | 60 % | 51.6 / 26.0 |
-| PosttrainPnPNovelFromPlateToPanSplitA | 30/50 | 60 % | 51.0 / 24.9 |
-| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 29/50 | 58 % | 56.1 / 31.6 |
-| PosttrainPnPNovelFromPlacematToBowlSplitA | 29/50 | 58 % | 51.9 / 24.4 |
-| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 27/50 | 54 % | 53.9 / 23.2 |
-| PosttrainPnPNovelFromPlateToBowlSplitA | 25/50 | 50 % | 58.6 / 27.2 |
-| PnPMilkToMicrowaveClose | 24/50 | 48 % | 66.8 / 41.7 |
-| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 23/50 | 46 % | 62.1 / 29.3 |
-| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 21/50 | 42 % | 65.4 / 31.5 |
-| PnPCupToDrawerClose | 19/50 | 38 % | 65.9 / 26.5 |
-| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 19/50 | 38 % | 67.0 / 29.5 |
-| PnPPotatoToMicrowaveClose | 18/50 | 36 % | 77.0 / 53.8 |
-| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 69.0 / 28.3 |
+| Plate | 3 | 78.0 % (117/150) | 74.0 % |
+| Basket | 2 | 65.0 % (65/100) | 57.0 % |
+| Pot | 2 | 61.0 % (61/100) | 59.0 % |
+| Pan | 2 | 60.0 % (60/100) | 65.0 % |
+| Cardboard box | 3 | 58.7 % (88/150) | 58.0 % |
+| Bowl | 2 | 54.0 % (54/100) | 50.0 % |
+| Tiered basket | 2 | 44.0 % (44/100) | 55.0 % |
+| Tiered shelf | 2 | 36.0 % (36/100) | 38.0 % |
+
+Per task, sorted by OV INT8 asym success. Mean policy calls over all episodes and over successful ones; the
+limit is 90 calls:
+
+| Task | OV INT8 asym | Rate | Mean calls (all / success) | OV f16 |
+|---|---|---|---|---|
+| PosttrainPnPNovelFromPlateToPlateSplitA | 42/50 | 84 % | 36.4 / 26.2 | 41/50 |
+| PnPBottleToCabinetClose | 41/50 | 82 % | 52.3 / 44.0 | 34/50 |
+| PosttrainPnPNovelFromTrayToPlateSplitA | 40/50 | 80 % | 39.9 / 27.4 | 36/50 |
+| PnPCanToDrawerClose | 39/50 | 78 % | 49.1 / 37.6 | 36/50 |
+| PnPWineToCabinetClose | 39/50 | 78 % | 66.3 / 59.7 | 38/50 |
+| PosttrainPnPNovelFromPlacematToPlateSplitA | 35/50 | 70 % | 44.0 / 24.3 | 34/50 |
+| PosttrainPnPNovelFromPlacematToBasketSplitA | 33/50 | 66 % | 52.5 / 33.2 | 26/50 |
+| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 32/50 | 64 % | 51.9 / 30.5 | 31/50 |
+| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 32/50 | 64 % | 48.1 / 24.6 | 29/50 |
+| PosttrainPnPNovelFromTrayToPotSplitA | 31/50 | 62 % | 50.0 / 25.5 | 30/50 |
+| PosttrainPnPNovelFromCuttingboardToPanSplitA | 30/50 | 60 % | 51.5 / 25.8 | 33/50 |
+| PosttrainPnPNovelFromCuttingboardToPotSplitA | 30/50 | 60 % | 51.6 / 26.0 | 29/50 |
+| PosttrainPnPNovelFromPlateToPanSplitA | 30/50 | 60 % | 51.0 / 24.9 | 32/50 |
+| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 29/50 | 58 % | 56.1 / 31.6 | 28/50 |
+| PosttrainPnPNovelFromPlacematToBowlSplitA | 29/50 | 58 % | 51.9 / 24.4 | 28/50 |
+| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 27/50 | 54 % | 53.9 / 23.2 | 30/50 |
+| PosttrainPnPNovelFromPlateToBowlSplitA | 25/50 | 50 % | 58.6 / 27.2 | 22/50 |
+| PnPMilkToMicrowaveClose | 24/50 | 48 % | 66.8 / 41.7 | 22/50 |
+| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 23/50 | 46 % | 62.1 / 29.3 | 27/50 |
+| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 21/50 | 42 % | 65.4 / 31.5 | 28/50 |
+| PnPCupToDrawerClose | 19/50 | 38 % | 65.9 / 26.5 | 22/50 |
+| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 19/50 | 38 % | 67.0 / 29.5 | 21/50 |
+| PnPPotatoToMicrowaveClose | 18/50 | 36 % | 77.0 / 53.8 | 15/50 |
+| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 69.0 / 28.3 | 17/50 |
 
 Observations:
 - All 495 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
   errored on the server.
-- The weak spots are tiered destinations (shelf 36 %, basket 44 %), the microwave tasks (milk 48 %,
-  potato 36 %) and `PnPCupToDrawerClose` (38 %). Plate destinations are the easiest (78 %).
-- Per lane (scene layout seed), success ranges from 127/240 (52.9 %, lane 1) to 151/240 (62.9 %,
-  lane 2). This spread is within the per-lane noise (about ±6.2 points).
-- Episode 0 of every lane uses the smoke-run scenes. The smoke runs are in the table above (f16 3/5 and
-  0/4, INT8 asym 5/5 and 1/5). Five episodes say nothing about precision.
-- This run alone cannot say whether the 1.55-point gap or the weak tasks come from INT8 or from the
-  checkpoint. That needs the OV f16 and torch bf16 runs on the same protocol (f16: next section).
-
-### Result: OV f16, full protocol (24 tasks × 50 episodes)
-
-```bash
-N_EPISODES=50 bash $R rldx11_gr1_ov_f16 exports/rldx11_gr1_ov_a64 GPU.0
-```
-
-Export `exports/rldx11_gr1_ov_a64` (FP16 weights, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of this
-machine, f16 inference precision (device default). Same protocol as the INT8 asym run: seed 42, 5 lanes ×
-10 episodes per task, 8 actions per call, 720 steps (90 calls), uniform timesteps, reset protocol on (same
-seed-manifest hash), `MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_f16/`.
-
-| | Value |
-|---|---|
-| **Success** | **57.4 % (689/1,200)** |
-| 95 % binomial interval | about ±2.8 points (54.6 % to 60.2 %) |
-| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-2.9 points) |
-| OV INT8 asym, same protocol (second B70 machine) | 58.75 % (-1.3 points) |
-| Policy calls | 67,937 (mean 56.6 per episode) |
-| Wall time | about 3 h 42 min (2026-11-25, 18:34 to 22:16) |
-| Seed-manifest substitutions | 130, as expected for a full run |
-| Server errors / rejected requests | none (no error, traceback, NaN or inf in `server.log` or any `eval.log`) |
-
-**Is it in range?** Yes, but at the low edge. Upstream's 60.3 % sits 0.1 point above our interval, so the
-strict "inside each other's interval" reading is borderline. That reading treats upstream's number as
-exact; it is itself a 1,200-episode sample. A two-proportion test gives:
-
-| Comparison | Gap | z | p (two-sided) |
-|---|---|---|---|
-| OV f16 vs upstream bf16 (60.3 %) | -2.9 points | 1.43 | 0.15 |
-| OV f16 vs OV INT8 asym (58.75 %) | -1.3 points | 0.66 | 0.51 |
-
-Neither gap is significant, and closed loop moves by a few points between identical runs (RoboCasa INT8:
-3 points). Two further signs that f16 precision is not the cause: f16 scores below INT8, which runs the same
-f16 graph plus weight quantization, and f16 open-loop parity is closer to fp32 than torch bf16 (mean
-4.8e-4 vs 1.10e-3). The torch bf16 run on the same scenes settles it: 58.5 %, between f16 and INT8
-([below](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes)).
-
-By task group (INT8 asym from the previous section):
-
-| Group | Tasks | OV f16 | OV INT8 asym |
-|---|---|---|---|
-| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 55.7 % (167/300) | 60.0 % (180/300) |
-| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.0 % (522/900) | 58.3 % (525/900) |
-
-Rearrangement by destination:
-
-| Destination | Tasks | OV f16 | OV INT8 asym |
-|---|---|---|---|
-| Plate | 3 | 74.0 % (111/150) | 78.0 % |
-| Pan | 2 | 65.0 % (65/100) | 60.0 % |
-| Pot | 2 | 59.0 % (59/100) | 61.0 % |
-| Cardboard box | 3 | 58.0 % (87/150) | 58.7 % |
-| Basket | 2 | 57.0 % (57/100) | 65.0 % |
-| Tiered basket | 2 | 55.0 % (55/100) | 44.0 % |
-| Bowl | 2 | 50.0 % (50/100) | 54.0 % |
-| Tiered shelf | 2 | 38.0 % (38/100) | 36.0 % |
-
-Per task, sorted by f16 success. Mean policy calls over all episodes and over successful ones; the limit
-is 90 calls:
-
-| Task | OV f16 | Rate | Mean calls (all / success) | OV INT8 asym |
-|---|---|---|---|---|
-| PosttrainPnPNovelFromPlateToPlateSplitA | 41/50 | 82 % | 36.3 / 24.5 | 42/50 |
-| PnPWineToCabinetClose | 38/50 | 76 % | 68.2 / 61.3 | 39/50 |
-| PnPCanToDrawerClose | 36/50 | 72 % | 52.3 / 37.6 | 39/50 |
-| PosttrainPnPNovelFromTrayToPlateSplitA | 36/50 | 72 % | 46.0 / 28.9 | 40/50 |
-| PnPBottleToCabinetClose | 34/50 | 68 % | 58.1 / 43.1 | 41/50 |
-| PosttrainPnPNovelFromPlacematToPlateSplitA | 34/50 | 68 % | 45.4 / 24.4 | 35/50 |
-| PosttrainPnPNovelFromCuttingboardToPanSplitA | 33/50 | 66 % | 49.1 / 28.0 | 30/50 |
-| PosttrainPnPNovelFromPlateToPanSplitA | 32/50 | 64 % | 50.3 / 28.0 | 30/50 |
-| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 31/50 | 62 % | 51.9 / 28.6 | 32/50 |
-| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 30/50 | 60 % | 51.0 / 25.0 | 27/50 |
-| PosttrainPnPNovelFromTrayToPotSplitA | 30/50 | 60 % | 52.1 / 26.9 | 31/50 |
-| PosttrainPnPNovelFromCuttingboardToPotSplitA | 29/50 | 58 % | 51.5 / 23.7 | 30/50 |
-| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 29/50 | 58 % | 52.3 / 24.9 | 32/50 |
-| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 28/50 | 56 % | 54.9 / 27.2 | 29/50 |
-| PosttrainPnPNovelFromPlacematToBowlSplitA | 28/50 | 56 % | 54.9 / 27.3 | 29/50 |
-| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 28/50 | 56 % | 56.3 / 29.9 | 21/50 |
-| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 27/50 | 54 % | 58.9 / 32.4 | 23/50 |
-| PosttrainPnPNovelFromPlacematToBasketSplitA | 26/50 | 52 % | 60.3 / 32.9 | 33/50 |
-| PnPCupToDrawerClose | 22/50 | 44 % | 62.4 / 27.3 | 19/50 |
-| PnPMilkToMicrowaveClose | 22/50 | 44 % | 68.6 / 41.4 | 24/50 |
-| PosttrainPnPNovelFromPlateToBowlSplitA | 22/50 | 44 % | 62.9 / 28.4 | 25/50 |
-| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 21/50 | 42 % | 65.1 / 30.7 | 19/50 |
-| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 70.2 / 31.8 | 17/50 |
-| PnPPotatoToMicrowaveClose | 15/50 | 30 % | 79.6 / 55.3 | 18/50 |
-
-Observations:
-- All 511 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
-  errored on the server. The checkpoint with the largest f16 overflow runs 1,200 episodes in f16 with no
-  NaN, so the VL-row rescale holds in closed loop.
-- The weak tasks are the same as for INT8 asym: tiered shelf (38 %), the microwave tasks (milk 44 %,
-  potato 30 %), `PnPCupToDrawerClose` (44 %). Plate destinations are again the easiest (74 %). So these
-  weak spots come from the checkpoint, not from INT8.
-- Per task, f16 is above INT8 on 6 tasks, equal on 1 and below on 17, mostly by 1 to 3 episodes. The
-  largest gaps go both ways: `PnPBottleToCabinetClose` and `PlacematToBasket` -7, `TrayToTieredbasket` +7
+- The weak spots are the same as for OV f16: tiered destinations (shelf 36 %, basket 44 %), the microwave
+  tasks (milk 48 %, potato 36 %) and `PnPCupToDrawerClose` (38 %). Plate destinations are again the
+  easiest (78 %). So these weak spots come from the checkpoint, not from INT8.
+- Per task, INT8 asym is above f16 on 16 tasks, equal on 1 and below on 7, mostly by 1 to 3 episodes. The
+  largest gaps go both ways: `PnPBottleToCabinetClose` and `PlacematToBasket` +7, `TrayToTieredbasket` -7
   (n=50 per task, ±about 14 points). The two runs were on different machines, so a small systematic
   difference from the simulator host cannot be ruled out; the pooled gap is not significant.
-- Per lane (scene layout seed), success ranges from 125/240 (52.1 %, lane 1) to 146/240 (60.8 %, lanes 2
-  and 4). Lane 1 is also the hardest for INT8 asym (52.9 %).
-- Episode 0 of every lane uses the smoke-run scenes: 3/5 on `PnPCanToDrawerClose` and 1/5 on
-  `PnPCupToDrawerClose`, against 3/5 and 0/4 in the f16 smoke run. Same export and seeds, again not
-  bit-reproducible.
+- Per lane (scene layout seed), success ranges from 127/240 (52.9 %, lane 1) to 151/240 (62.9 %,
+  lane 2). Lane 1 is also the hardest for OV f16 (52.1 %).
+- Episode 0 of every lane uses the smoke-run scenes. The smoke runs are in the table above (f16 3/5 and
+  0/4, INT8 asym 5/5 and 1/5). Five episodes say nothing about precision.
 
 ### Result: torch bf16 `compile`, full protocol (24 tasks × 50 episodes)
 
