@@ -1,9 +1,14 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, synced with the files on disk 2026-11-23; export optimizations and the GR-1 f16 full run added 2026-12-01; GR-1 torch bf16 full run added 2026-12-03. Scope: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, OpenVINO export from the upstream model
-(`RLDX-1/run_scripts/export/rldx_openvino.py`), served on the Arc Pro B70 (`GPU.0`).
+Date: 2026-11-18, last updated 2026-12-03 (export optimizations, OV plugin patches, GR-1 full runs).
+Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
+below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
+from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
+for everything, Arc B390 iGPU for latency only.
 
 ## TL;DR
+
+LIBERO (`RLDX-1.1-FT-LIBERO-IMG`, 1/16-rescale IRs from before the export optimizations):
 
 | | OV f16 (B70) | **OV INT8 (B70)** |
 |---|---|---|
@@ -25,7 +30,10 @@ RoboCasa export optimizations (2026-12-01, ported from Chon-Ming's OpenVINO work
 [RoboCasa export optimizations from Chon-Ming](#robocasa-export-optimizations-from-chon-ming-2026-12-01)): f16 **107.3 → 97.4 ms
 (-9 %)**, INT8 asym **89.7 → 78.3 ms (-13 %)** on the B70, open-loop parity unchanged within noise.
 On the Arc B390 iGPU, INT8 asym goes **283.0 → 251.7 ms (-11 %)**, INT8 sym 279.0 → 247.9 ms (-11 %) and
-f16 395.1 → 368.7 ms (-7 %). Closed loop not re-run yet.
+f16 395.1 → 368.7 ms (-7 %). Chon-Ming's OpenVINO plugin patches on top (source build `2abe4c9`, same IRs):
+B70 INT8 sym **71.8 ms**, INT8 asym **75.1 ms**; B390 INT8 sym **224.6 ms**, INT8 asym **232.6 ms**, f16 **346.1 ms**. All
+closed-loop results in this report use IRs from before these optimizations; the optimized IRs have not been
+run closed loop yet.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -35,12 +43,15 @@ p ≈ 0.36): OV f16 and INT8 match torch bf16 on the same scenes.
 
 ## Setup
 
+The checkpoint row is for the LIBERO runs; RoboCasa and GR-1 have their own sections.
+
 | Item | Value |
 |---|---|
 | Checkpoint | `RLWRLD/RLDX-1.1-FT-LIBERO-IMG` (2 cameras × 1 frame, 256², text bucket 64) |
 | Device | Intel Arc Pro B70 (`GPU.0`). `GPU.1` is the RTX 3090 through OpenCL; do not use it |
+| Second device | Arc B390 iGPU of an ASUS NUC (Core Ultra X7 358H, 32 GB LPDDR5 shared), latency only |
 | Host | i9-10980XE, 125 GB RAM; RTX 3090 used for torch references |
-| Software | OpenVINO 2026.4.1, NNCF 3.4.0, RLDX-1 `v1.1.0` (`dev-1.1` branch + local export patches) |
+| Software | OpenVINO 2026.4.1 (pip), or the source build `2abe4c9` with Chon-Ming's plugin patches where a row says "+ OV plugin patches"; NNCF 3.4.0; RLDX-1 `v1.1.0` + the export code on `dev-1.1-chon-ming` |
 | Export | fp32 CPU trace → IR with FP16 weights, static shapes, batch 1 |
 
 ### Pipeline
@@ -68,6 +79,69 @@ N_EPISODES=10 bash run_scripts/export/eval_libero_openvino.sh rldx11_ov_int8 \
     /tmp/rldx11_libero_img_ov_a64_int8 GPU.0
 ```
 
+The LIBERO IRs above were written to `/tmp` and no longer exist; write new ones to `exports/`. Exporting on
+`dev-1.1-chon-ming` now also applies the 1/64 VL-row rescale and the export optimizations, so a re-export
+is not the IR measured in the LIBERO sections.
+
+## OpenVINO changes in `dev-1.1-chon-ming` vs `main`
+
+`git diff main...dev-1.1-chon-ming`: 16 files, of which 9 are model/planner source, 4 are export and
+eval scripts, and the rest are reports and `.gitattributes`. The model changes are all exact in fp32 (or
+exact up to the VL-row norm eps). Unless a row says "export only", the change is also live in eager torch
+and gives the same results there. Every export-only change is applied by `rldx_openvino.py export` and
+recorded in `rldx_openvino.json`.
+
+**1. Export entry point (new code).**
+
+| Change | Where | What it does |
+|---|---|---|
+| `RLDXExport`, `layout_signature`, `graph_inputs` | `rldx/model/export.py` (new) | Wraps the upstream eager `RLDX.get_action` for one planned input layout, so the model is not re-implemented. Non-empty tensor leaves become named graph inputs; host layout, plan sizes and empty tensors are baked in. Noise is a graph input, so parity runs can share it with torch. A request whose layout differs from the exported one (text bucket, resolution, batch) is rejected. |
+| Tensor-image path in the graph | `rldx/model/export.py` | Raw `uint8` frames are normalized and patchified inside the IR (`TensorImageSpec.pixel_values`), so the host does no image preprocessing. |
+| `rldx_openvino.py` | `run_scripts/export/` (new) | `export` (fp32 CPU trace → IR with FP16 weights, static shapes, named inputs/outputs), `quantize` (NNCF data-free weight compression: `int8_sym`, `int8_asym`, `int4_*`, `--ignore`), `parity`, `bench`, `serve` (upstream policy server on torch or an IR; `--record-dir` records fixtures), `--ov-config KEY=VALUE`. |
+| Closed-loop runners | `run_scripts/export/eval_{libero,robocasa,gr1}_openvino.sh` (new) | Upstream eval protocols against the OV server, upstream launchers untouched. |
+
+**2. Changes needed to convert at all** (commit `e26ee29`). Without them `ov.convert_model` fails, or the
+graph does not compile on the GPU.
+
+| Change | Where | Why |
+|---|---|---|
+| Local correlation gathered with plain indexing instead of `torch.diagonal` + pad + stack | `motion.py` (`STSSTransformation`) | OpenVINO has no `aten::diagonal` conversion rule. |
+| Patchify split into two permutes, rank ≤ 8 | `tensor_image.py` | The previous single rank-10 permute exceeds the GPU plugin's rank limit. Output order is unchanged. |
+| RoPE ids: skip zero-length slice writes | `msat.py` (`_position_ids`) | OpenVINO constant folding fails on zero-element writes. |
+| `.mT` → `.transpose(-1, -2)` | `qwen3vl_execution.py` | No `aten::mT` conversion rule. |
+| `original_inv_freq` gets its own storage (`clone()`) | `modeling_qwen3_vl.py` | Two buffers that alias one tensor break the tracer. |
+| Skip `create_causal_mask` when `text_attention` is planned | `modeling_qwen3_vl.py` | That mask is never used on the planned path, and its transformers vmap code does not trace. |
+| Empty tensors are not graph inputs | `export.py` (`_is_input`) | Constant folding crashes on empty inputs. |
+
+**3. f16 correctness on the GPU.**
+
+| Change | Where | Why |
+|---|---|---|
+| VL-row rescale: `MSAT.rescale_vl_rows(s)` scales `vl_proj_to_sa`, and `SingleStreamBlock(row_scale=...)` scales the cognition rows of each residual update by s (default 1/64, `--vl-row-scale`). Export only. | `msat.py`, `blocks.py` (commit `8a6fde9`, replaces the earlier 1/16 whole-stream rescale from `e26ee29`) | The cognition rows of the MSAT single-stream residual peak at 6e4 to 3.85e5, above the f16 max of 65,504. Exact apart from the norm eps on those rows. See [f16 overflow: upstream's fix](#f16-overflow-upstreams-fix). |
+| First denoising step gets its own copy of every double block's `vl_mlp.w3` (`untie_first_denoising_step`). Export only. | `export.py` | Works around an OV GPU f16 bug on weights shared by the unrolled denoising steps (physical-ai-studio#1428). Identical constants are stored once, so the IR does not grow. |
+| Both are on by default (`--no-f16-safe` turns them off). The export checks fp32 exactness against `--rescale-tol` and prints the activation peaks before and after. | `rldx_openvino.py` | |
+
+**4. Latency** (commit `90069e3`, 2026-12-01, ported from Chon-Ming's workspace; see
+[RoboCasa export optimizations from Chon-Ming](#robocasa-export-optimizations-from-chon-ming-2026-12-01)).
+
+| Change | Where | Effect on the IR / GPU |
+|---|---|---|
+| `masked_scatter_rows`: each selected row is gathered by its rank (`cumsum` in int64) instead of compacting the mask. Used for the image-embedding scatter and the layer-4 motion-slot insert. | `layer_wrapper.py`, `adapter.py` | Static shapes, no `NonZero` (2 → 0 nodes, -4.5 ms on the B70 f16 IR). |
+| Batched vision attention: when all images have the same length, one direct 4D `F.scaled_dot_product_attention` call instead of one call per image through the transformers wrapper. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | Vision SDPA 324 → 27 nodes, all fused (the wrapper traced to 5D, which the GPU plugin decomposes). Falls back to the per-image loop for mixed sizes. |
+| `split_qkv()`: three exact q/k/v `Linear`s instead of one `qkv` plus reshape/permute/unbind. Export only (`--no-split-vision-qkv` to skip). | `modeling_qwen3_vl.py`, `rldx_openvino.py` | Crop + Split 3.5 → 0.3 ms on the B70 (14.5 → 1.1 ms on the B390). +54 MatMuls. |
+| Text attention: additive float mask instead of a boolean one, and KV heads expanded with `repeat_interleave` instead of `enable_gqa=True`. | `qwen3vl_execution.py` (`_sdpa_attend`) | The 18 text SDPAs become 4D with a float mask, so the GPU runs them fused. They had never been fused, not even in the original IR. |
+| `--hidden-alignment` (64 or 128): zero-pads the SwiGLU / vision-MLP widths, using the padding upstream already applies for its `any:*` presets. Export flag only, no model change. | `rldx_openvino.py` | Avoids the slow INT8 GEMM fallback for K = 10,922 (`w3` 1.35 ms per call). 64 is enough; 128 adds about 1 % in INT8. |
+
+Net effect of group 4 on RoboCasa, stock OpenVINO 2026.4.1: SDPA 390 → 93 nodes (all fused), ops
+17,411 → 16,449, Transposes 770 → 558. Latency on the B70: f16 107.3 → 97.4 ms (-9 %), INT8 asym 89.7 →
+78.3 ms (-13 %). On the B390: f16 -6.7 %, INT8 sym and asym -11 %. Open-loop parity is unchanged within
+noise.
+
+**Not in this branch.** Chon-Ming's OpenVINO plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles,
+DynamicQuantize fusion, oneDNN) live in the OpenVINO source build `2abe4c9`, not in RLDX-1. The same IRs
+run on that build give a further -4 % (B70) to -8 % (B390) for INT8 asym. His IR rewrites were not ported:
+they match node names, width 1152 and bf16 constants, so they do not apply to our f16 IR.
+
 ## Precision
 
 | Part | f16 export | INT8 export |
@@ -77,30 +151,37 @@ N_EPISODES=10 bash run_scripts/export/eval_libero_openvino.sh rldx11_ov_int8 \
 | Everything else (norms, SDPA, RoPE, residual adds) | FP16 | FP16 |
 | MSAT f16 overflow fix | see below | see below |
 
-Two rescale recipes appear in this report:
-- **1/16 on the whole state-action residual stream** (described below): the LIBERO IRs in `/tmp`, the
-  RoboCasa parity results, the RoboCasa `benchmark_app` and B390 numbers and the RoboCasa 10-episode run.
-- **Upstream's VL-row rescale, 1/64** (see [f16 overflow: upstream's fix](#f16-overflow-upstreams-fix)):
-  every IR now in `exports/` (`vl_row_scale: 0.015625` in `rldx_openvino.json`). The RoboCasa IRs were
-  re-exported on 2026-11-20 and overwrote the 1/16 ones. The B70 `bench` numbers and the 2026-11-20
-  RoboCasa smoke run use them, as does everything on GR-1.
-
 - **The OV analogue of RLDX's `any:fp8`.** `any:fp8` is W8A8 e4m3 with one scale per weight channel and
   activation scales computed per row on every call, with no calibration (`torch._scaled_mm`). Xe2 has no
   FP8 matrix units, so the closest OV recipe is INT8 W8A8 with the same scale structure: per-channel
   weights, dynamic per-token activations, and no calibration data.
-- **f16 overflow.** Without the fix, the MSAT state-action residual reaches about 111k, above the f16
-  limit of 65,504. The export divides every writer to that stream by 16 and adjusts the norm eps
-  (exact in fp32; peak after rescaling ~7k). Quantization neither fixes nor worsens this: INT8 matmul
-  outputs go back to f16 before the residual add. The rescale must therefore stay, and quantization is
-  applied to the rescaled IR.
+- **f16 overflow.** Without the fix, the MSAT single-stream residual goes above the f16 limit of
+  65,504: 73k to 111k on our RoboCasa and LIBERO inputs, up to 385k on GR-1 (upstream). Only the 64
+  cognition rows overflow; the state and action rows stay below about 2k. The export scales the
+  cognition rows by 1/64 (`--vl-row-scale`, see
+  [f16 overflow: upstream's fix](#f16-overflow-upstreams-fix)). This is exact in fp32 apart from the
+  norm eps on those rows; the GR-1 cognition-row peak drops from 3.47e5 to 5.4e3. Quantization neither
+  fixes nor worsens the overflow: INT8 matmul outputs go back to f16 before the residual add. The
+  rescale must therefore stay, and quantization is applied to the rescaled IR. Two recipes appear in
+  this report:
+  - **Upstream's VL-row rescale, 1/64** (current): every IR now in `exports/` (`vl_row_scale: 0.015625`
+    in `rldx_openvino.json`): the `_a64*` RoboCasa and GR-1 IRs (2026-11-20, which overwrote the 1/16
+    RoboCasa ones) and the optimized `_opt*` RoboCasa IRs (2026-12-01 and 2026-12-03). The B70 `bench`
+    numbers, the 2026-11-20 RoboCasa smoke run, all export-optimization results and everything on GR-1
+    use them.
+  - **1/16 on the whole state-action residual stream** (superseded): every writer to the stream was
+    divided by 16 and the norm eps adjusted (peak after rescaling about 4.6k to 7k). Still used by all
+    LIBERO results (those IRs are gone), the parity table in the RoboCasa readiness section, the RoboCasa
+    `benchmark_app` and B390 columns, the B390 "before" rows and the RoboCasa 10-episode run.
 - **Hidden alignment matters.** The action model's SwiGLU width is 10,922, not a multiple of 64. With
   INT8 weights, `vl_mlp.w3` (K=10,922) fell back to a slow path at 1.35 ms per call, which made INT8
   slower than f16 overall. `--hidden-alignment 64` zero-pads the width to 10,944, the same padding
   RLDX-1.1 applies at load for its `any:*` presets. The padding is exact (0.0 difference in fp32) and
-  removes the fallback.
+  removes the fallback. The `_a64*` IRs (closed-loop runs) use 64. The newer optimized `_a128_opt*` IRs
+  use 128 (width 11,008, as in Chon-Ming's K-pad). Over 64, that gains nothing in f16 and about 1 % in
+  INT8 (see [RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01)).
 
-## Latency
+## LIBERO latency
 
 Median `get_action` time per call: batch 1, 2 × 50 calls after 10 warm-up calls. "Model" is time
 inside the OV infer request. The input is a blank observation: the graph has static shapes and a fixed
@@ -133,7 +214,7 @@ GPU profile, device time by region (unpadded IRs; the padded INT8 IR has not bee
 In the f16 IR, 83 % of device time is FullyConnected. The text `gate_up_proj` layers run at roughly
 80 % of the B70's 608 GB/s, i.e. they are bandwidth-bound, which is why INT8 weights pay off there.
 
-## Open-loop parity
+## LIBERO open-loop parity
 
 Normalized action chunk compared with torch fp32 on CPU, 8 recorded LIBERO observations, shared noise.
 
@@ -201,8 +282,8 @@ matches the old one bit for bit: `torch.equal` on the function for both correlat
 shapes, and on the full `forward`. OV CPU f32 vs torch fp32 after export: 1.1e-3.
 
 **Overflow.** Same pattern as LIBERO. The MSAT state-action residual peaks at 73.1k in fp32, above the f16
-limit. The /16 rescale is exact (0.0 difference in fp32) and brings the peak down to about 4.6k. The
-next-largest activations are in text layers 14 and 16, at 12.3k. No NaN or inf appeared on any device or precision.
+limit. The /16 rescale is exact (0.0 difference in fp32) and brings the peak down to about 4.6k (this
+recipe is superseded by the 1/64 VL-row rescale, see [Precision](#precision)). The next-largest activations are in text layers 14 and 16, at 12.3k. No NaN or inf appeared on any device or precision.
 
 **Fixtures.** 33 real observations recorded from the torch `eager` server, one episode each on
 `PnPCounterToCab`, `OpenDrawer`, `TurnOnSinkFaucet`, `CoffeePressButton`, `OpenDoubleDoor` and
@@ -314,16 +395,20 @@ done
 
 ## Running latency and parity on a new machine
 
-These steps were checked on a fresh clone of `dev-1.1` without flash-attn. On the B70, `bench` gave
-89.0 ms for INT8 asym and `parity` reproduced the numbers above (max 6.64e-2, mean 9.2e-4, cos 0.99919).
+These steps were checked on a fresh clone of `dev-1.1` without flash-attn, before the export
+optimizations. On the B70, `bench` gave 89.0 ms for INT8 asym and `parity` reproduced the numbers above
+(max 6.64e-2, mean 9.2e-4, cos 0.99919). With `dev-1.1-chon-ming`, step 5 builds the optimized graph: expect
+the `_a64_opt` numbers of
+[RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01) instead (INT8 asym
+about 79 ms, parity max 9.95e-2). Copied `exports/rldx11_robocasa_ov_a64*` IRs are the unoptimized ones.
 
 Requirements: Linux x86_64 with `git` and [`uv`](https://docs.astral.sh/uv/), an Intel GPU with its
 compute runtime (driver) installed, and a user that can open `/dev/dri/renderD*` (usually the `render`
 group). No CUDA is needed. Disk: venv 6.5 GB, checkpoint 13 GB, and 12 GB (f16) or 5.7 GB (INT8) per IR.
 
 ```bash
-# 1. Code: the fork's dev-1.1 branch (upstream v1.1.0 lacks run_scripts/export and the export patches)
-git clone -b dev-1.1 git@github.com:eugene123tw/RLDX-1.git ~/git/RLDX-1
+# 1. Code: the fork's dev-1.1-chon-ming branch (upstream v1.1.0 lacks run_scripts/export and the export patches)
+git clone -b dev-1.1-chon-ming git@github.com:eugene123tw/RLDX-1.git ~/git/RLDX-1
 cd ~/git/RLDX-1
 
 # 2. Model venv. flash-attn needs CUDA to build and the export script runs PyTorch SDPA, so skip it
@@ -378,7 +463,8 @@ They come from his OpenVINO workspace for the same checkpoint, shared with us as
 the model's publisher, not the author of the optimizations). It exports two bf16 graphs
 (`backbone`, `denoise`) with `torch.export`, applies its fixes as runtime monkey-patches and IR rewrites, and
 measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
-`v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead. Their IR
+`v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead (commit
+`90069e3` on `dev-1.1-chon-ming`). Their IR
 rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
 Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 and B70 "+ OV plugin patches"
 rows (source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
@@ -493,7 +579,7 @@ Percentages are against the stock row of the same column.
 |---|---|---|---|---|---|
 | bf16 / f16 | stock | 262 + 96 = 358 ms | 395.1 ms (1/16 IR, 2026-11-18) | 107.3 ms | 121.9 ms |
 | | + export optimizations | 230 + 96 = 326 ms (-8.9 %) | **368.7 ms (-6.7 %)** | **97.4 ms (-9.2 %)** | 98.1 ms (-19.5 %) |
-| | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | not applied | not applied | not reported |
+| | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | **346.1 ms (-12.4 %)** | not measured | not reported |
 | INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | 86.7 ms (1/16 IR, 2026-11-18) | — |
 | | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | not measured | — |
 | | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | **71.8 ms (-17.2 %)** | — |
@@ -506,6 +592,8 @@ Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), 
 
 - The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
   fused before.
+- With the plugin patches, f16 on the B390 gains another -6.1 % (368.7 → 346.1 ms), against -4.6 % for
+  Chon-Ming (326 → 311 ms). Against stock: -12.4 % for us, -13.1 % for them.
 - Chon-Ming's INT8 export-optimization step includes K-pad; without it, the int8 GEMMs with K = 4304 and 10928
   fall back to bf16/f16 (his `metadata.json`). Our stock IR already had `--hidden-alignment 64`, so that gain is
   in our stock number, not in our export-optimization step.
@@ -531,14 +619,17 @@ re-measured). The optimized rows are 2 × 50 calls; f16 and INT8 sym were measur
 | INT8 asym `_a128_opt_int8asym` | **251.7 ms (-11.1 %)** | 250.2 ms | 242.1 ms |
 | INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **224.6 ms (-9.4 %)** | 223.1 ms | — |
 | INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **232.6 ms (-7.6 %)** | 231.0 ms | — |
+| f16 `_a128_opt`, + OV plugin patches | **346.1 ms (-6.1 %)** | 344.7 ms | — |
 
-The last two rows (2026-12-03, 2 × 50 calls) run the same IRs on a source build of OpenVINO at `2abe4c9`
-with Chon-Ming's plugin patches, through `PYTHONPATH`/`LD_LIBRARY_PATH` pointing at the build tree; no
-re-export. Their percentages are against the optimized rows above. Against the stock IRs: INT8 sym
-279.0 → 224.6 ms (-19.5 %), INT8 asym 283.0 → 232.6 ms (-17.8 %).
+The last three rows (2026-12-03, 2 × 50 calls; f16 repeats 346.2 / 346.0 ms) run the same IRs on a source
+build of OpenVINO at `2abe4c9` with Chon-Ming's plugin patches, through `PYTHONPATH`/`LD_LIBRARY_PATH`
+pointing at the build tree; no re-export. Their percentages are against the optimized rows above. Against
+the stock IRs: f16 395.1 → 346.1 ms (-12.4 %), INT8 sym 279.0 → 224.6 ms (-19.5 %), INT8 asym 283.0 →
+232.6 ms (-17.8 %).
 
 - f16 gains less than INT8: -26.4 ms (-6.7 %) against about -31 ms (-11 %) for both INT8 IRs. On the
   B70 it is -9 % vs -13 %. The f16 IRs on the B390 have not been profiled, so the breakdown is unknown.
+  The plugin patches add a similar step to all three: f16 -6.1 %, INT8 sym -9.4 %, INT8 asym -7.6 %.
 - The 2026-11-18 asym number (290.7 ms) was 3 % above the idle re-measurement (283.0 ms). If the f16
   and sym "before" numbers are inflated the same way, their gains are overstated by up to 3 points.
 - INT8 sym is 3.8 ms faster than asym here, as on the B70 (about 3 ms). Its parity on the optimized IR
@@ -596,7 +687,7 @@ Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took 
 the new IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
 INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
 B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
-patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms).
+patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms) and f16 on the B390 (346.1 ms).
 
 ## RoboCasa success rate (OV on the B70)
 
@@ -766,7 +857,8 @@ N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym
 ```
 
 Same export, device, f16 inference precision and protocol as the 10-episode run (the manifest is
-unchanged), 5 lanes × 10 episodes per task. The run directory held no earlier episodes (every lane logged
+unchanged), 5 lanes × 10 episodes per task. The RoboCasa manifest does not record `vl_row_scale`, so it does
+not show whether this IR had the 1/16 or the 1/64 rescale. The run directory held no earlier episodes (every lane logged
 `Detected 0 recorded episode(s)`), so all 1,200 episodes were run fresh here instead of resuming the
 10-episode run. Outputs are in `output_final/robocasa/rldx11_ov_int8asym/` (`summary.csv`, and
 `simulation_results.csv`, `eval.log` and videos per task).
@@ -870,7 +962,8 @@ fp32 0.08 % to 0.11 % relative L2 (their bf16 path: 0.7 % to 1.0 %). Our synthet
 (cognition rows pushed to 162k): fp32 relative difference 2e-7, the original gives non-finite f16
 outputs, the rescaled one 7e-4 relative L2. The state and action rows are untouched.
 
-Compared with the 1/16 rescale used for the IRs above: 1/16 would leave GR-1 at about 24k. The new
+Compared with the 1/16 rescale of the earlier IRs (see [Precision](#precision)): 1/16 would leave GR-1
+at about 24k. The new
 recipe also touches one layer's weights instead of every writer to the stream, and leaves the double
 blocks alone. The export prints the single-stream peaks split into cognition rows
 (`<msat.single.vl_rows>`) and state/action rows (`<msat.single.sa_rows>`), before and after the
@@ -1357,19 +1450,20 @@ Observations:
 
 | Path | What |
 |---|---|
-| `RLDX-1/run_scripts/export/rldx_openvino.py` | `export` (`--hidden-alignment`), `quantize` (NNCF), `parity`, `bench`, `serve`, `--ov-config KEY=VALUE` |
+| `RLDX-1/run_scripts/export/rldx_openvino.py` | `export` (`--hidden-alignment`, `--vl-row-scale`, `--no-f16-safe`, `--no-split-vision-qkv`), `quantize` (NNCF), `parity`, `bench`, `serve`, `--ov-config KEY=VALUE` |
+| `RLDX-1/rldx/model/export.py` | `RLDXExport`: the traced `get_action` wrapper, layout check, first-step untie |
 | `RLDX-1/run_scripts/export/eval_libero_openvino.sh` | Closed-loop LIBERO with the OV server; `N_ENVS`, `[progress]` lines |
 | `RLDX-1/run_scripts/export/eval_robocasa_openvino.sh` | Closed-loop RoboCasa with the OV server; full or partial (`N_EPISODES`, `TASKS`, `TASK_LIMIT`) |
 | `RLDX-1/run_scripts/export/eval_gr1_openvino.sh` | Closed-loop GR-1 Tabletop with the OV server and the reset protocol; `RECORD_DIR` for fixtures |
 | `RLDX-1/results/ov_bench/*.json` | Bench and parity reports |
 | `RLDX-1/exports/rldx11_{robocasa,gr1}_ov_a64{,_int8,_int8asym}` | RoboCasa and GR-1 IRs, VL-row rescale 1/64 (2026-11-20) |
-| `RLDX-1/exports/rldx11_robocasa_ov_a{64,128}_opt{,_int8asym}` | RoboCasa IRs with the export optimizations (2026-12-01) |
+| `RLDX-1/exports/rldx11_robocasa_ov_a{64,128}_opt{,_int8asym}`, `rldx11_robocasa_ov_a128_opt_int8sym` | RoboCasa IRs with the export optimizations (2026-12-01; INT8 sym 2026-12-03) |
 | `RLDX-1/results/ov_opt/` | Export, quantize, bench, parity and profile logs for the export optimizations |
 | `physical-ai-studio/tmp_scripts/rldx11_ov_profile_ops.py`, `rldx11_ov_sdpa_probe.py` | GPU time per op type; which SDPA shapes the GPU plugin fuses |
 | `RLDX-1/fixtures/{libero,robocasa,gr1}`, `RLDX-1/fixtures/rldx11_*_ref_fp32.npz` | Parity fixtures (8, 33, 64) and cached fp32 references |
-| `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | LIBERO f16 and INT8 IRs, 1/16 rescale (in `/tmp`; move them out to keep them) |
-| `/tmp/ov_profile.py` | Per-layer GPU profile script (`PERF_COUNT`) |
+| `/tmp/rldx11_libero_img_ov_a64`, `/tmp/rldx11_libero_img_ov_a64_int8` | LIBERO f16 and INT8 IRs, 1/16 rescale. Deleted; re-export to reproduce |
 | `/tmp/ov_prof_types.py` (B390 NUC) | GPU time per op type, per (type, kernel) and top nodes for an export and fixture (`PERF_COUNT`) |
+| `RLDX-1/rldx11_ov_meeting_2026-12-03.md` | Notes for the 2026-12-03 sync with Chon-Ming (B390 comparison, questions, action items) |
 | Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 | `RLDX-1/output_final/gr1_tabletop/rldx11_gr1_ov_f16/` | Full-protocol GR-1 OV f16 run |
 | `RLDX-1/output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` | Full-protocol GR-1 torch bf16 `compile` run (A100, upstream `eval_gr1.sh`) |
@@ -1382,8 +1476,8 @@ Accuracy:
 - [ ] Repeat f16 and INT8 with `N_EPISODES=50` to match upstream reporting and tighten the interval.
 - [ ] Calibrate the parity bar: measure torch bf16 vs fp32 drift on the same fixtures and set `atol`
       from it instead of the fixed 5e-2.
-- [ ] If INT8 costs accuracy: keep sensitive layers in f16 (`quantize --ignore`, e.g. MSAT `sa_*`) or
-      try `int8_asym`.
+- [ ] If INT8 costs accuracy on LIBERO: keep sensitive layers in f16 (`quantize --ignore`, e.g. MSAT
+      `sa_*`) or use `int8_asym` (already the choice for RoboCasa and GR-1).
 
 Latency:
 - [ ] Profile the padded INT8 IR to see where the remaining 37 ms goes (action model vs text vs vision).
@@ -1395,6 +1489,7 @@ Latency:
 - [x] Try Chon-Ming's plugin patches on the B70 (source build `2abe4c9`): INT8 asym 78.3 → 75.1 ms
       (-4.1 %), INT8 sym 71.8 ms.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
+- [x] Optimized f16 IR on the B390 with the plugin patches: 368.7 → 346.1 ms (-6.1 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
       279.0 → 247.9 ms (-11.1 %).
 - [ ] Test OV `ACTIVATIONS_SCALE_FACTOR` as a replacement for the manual residual rescale (needs a
@@ -1421,7 +1516,8 @@ frames, 24 kitchen tasks × 50 episodes, success 73.1 % `compile` / 71.4 % `any:
 - [x] Full protocol (`N_EPISODES=50`) for INT8 asym: 71.8 % (861/1,200), second machine.
 - [ ] Full protocol (`N_EPISODES=50`) for f16, to compare with INT8 asym per task (stove, microwave PnP).
 - [x] Re-export with the VL-row rescale (2026-11-20) and re-run `bench` (106.8 / 86.5 / 89.1 ms).
-- [ ] Re-check parity on the VL-row IRs.
+- [ ] Re-check parity on the unoptimized VL-row IRs (`_a64*`). Done for the optimized f16 and INT8 asym IRs.
+- [ ] INT8 sym parity on `rldx11_robocasa_ov_a128_opt_int8sym`.
 - [ ] Record `vl_row_scale` in the RoboCasa runner's `manifest.json`, as the GR-1 runner does.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, requested by upstream; 24 tasks × 50 episodes, reported 60.3 %):
@@ -1444,5 +1540,6 @@ Engineering:
 - [ ] Batch > 1 export, so `N_ENVS=5` works and throughput can be measured.
 - [ ] Port `--hidden-alignment` and the INT8 path into the Studio library export
       (`physicalai-train`) and the Runtime manifest.
-- [ ] Move exports out of `/tmp`; free disk (the disk was at 100 % during LIBERO setup).
-- [ ] Commit `run_scripts/export/` (currently untracked in RLDX-1).
+- [x] Keep exports in `exports/`: RoboCasa and GR-1 are there. The LIBERO IRs in `/tmp` were lost; re-export
+      them into `exports/`.
+- [x] Commit `run_scripts/export/` and the model changes (on `dev-1.1-chon-ming`).
