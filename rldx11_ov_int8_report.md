@@ -1,6 +1,7 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, last updated 2026-12-03 (export optimizations, OV plugin patches, GR-1 full runs).
+Date: 2026-11-18, last updated 2026-12-04 (export optimizations, OV plugin patches, GR-1 full runs,
+RoboCasa INT8 sym closed loop on the optimized IR).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -31,9 +32,11 @@ RoboCasa export optimizations (2026-12-01, ported from Chon-Ming's OpenVINO work
 (-9 %)**, INT8 asym **89.7 → 78.3 ms (-13 %)** on the B70, open-loop parity unchanged within noise.
 On the Arc B390 iGPU, INT8 asym goes **283.0 → 251.7 ms (-11 %)**, INT8 sym 279.0 → 247.9 ms (-11 %) and
 f16 395.1 → 368.7 ms (-7 %). Chon-Ming's OpenVINO plugin patches on top (source build `2abe4c9`, same IRs):
-B70 INT8 sym **71.8 ms**, INT8 asym **75.1 ms**; B390 INT8 sym **224.6 ms**, INT8 asym **232.6 ms**, f16 **346.1 ms**. All
-closed-loop results in this report use IRs from before these optimizations; the optimized IRs have not been
-run closed loop yet.
+B70 INT8 sym **71.8 ms**, INT8 asym **75.1 ms**; B390 INT8 sym **224.6 ms**, INT8 asym **232.6 ms**, f16 **346.1 ms**.
+The fastest of these, INT8 sym on the optimized IR with the plugin patches, scores **72.8 %** on the full
+RoboCasa protocol (1,200 episodes), against 71.8 % for the unoptimized INT8 asym IR and upstream's 73.1 %
+`compile`: neither the optimizations, the patches nor sym weights cost accuracy. All other closed-loop
+results use IRs from before the optimizations.
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -172,7 +175,7 @@ they match node names, width 1152 and bf16 constants, so they do not apply to ou
   - **1/16 on the whole state-action residual stream** (superseded): every writer to the stream was
     divided by 16 and the norm eps adjusted (peak after rescaling about 4.6k to 7k). Still used by all
     LIBERO results (those IRs are gone), the parity table in the RoboCasa readiness section, the RoboCasa
-    `benchmark_app` and B390 columns, the B390 "before" rows and the RoboCasa 10-episode run.
+    `benchmark_app` and B390 columns and the B390 "before" rows.
 - **Hidden alignment matters.** The action model's SwiGLU width is 10,922, not a multiple of 64. With
   INT8 weights, `vl_mlp.w3` (K=10,922) fell back to a slow path at 1.35 ms per call, which made INT8
   slower than f16 overall. `--hidden-alignment 64` zero-pads the width to 10,944, the same padding
@@ -601,7 +604,9 @@ Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), 
   (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
   Measured on the B70: INT8 asym 78.3 → 75.1 ms (-4.1 %), against -7.6 % on the B390. No B70 profile
   with the patches yet.
-- We still use INT8 asym: INT8 sym failed the `any:fp8` bar on RoboCasa (1.50e-1 max).
+- INT8 sym failed the `any:fp8` parity bar on the 1/16 IR (1.50e-1 max), but in closed loop the optimized
+  INT8 sym IR with the plugin patches scores 72.8 % on the full RoboCasa protocol, 1 point above INT8 asym
+  (see [INT8 sym, optimized IR + OV plugin patches](#result-int8-sym-optimized-ir--ov-plugin-patches-full-protocol-24-tasks--50-episodes)).
 
 **Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
 inference precision (device default), fixture `000000`. The INT8 asym "before" IR is the 1/16 one
@@ -683,8 +688,9 @@ cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
 
 Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took about 3 min on this machine.
 
-**Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Not done yet: closed-loop RoboCasa on
-the new IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
+**Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Done 2026-12-04: full-protocol closed
+loop of the INT8 sym IR with the plugin patches on the B70 (72.8 %). Not done yet: closed-loop RoboCasa on
+the optimized f16 and INT8 asym IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
 INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
 B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
 patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms) and f16 on the B390 (346.1 ms).
@@ -768,80 +774,6 @@ The quick check ran end to end with the INT8 asym export. The latest run (2026-1
 pooled, no server errors. The first run on the 1/16 IR gave 8/10 (`TurnOnStove` 3/5). Lanes 0 to 4 produced `env00` to `env04`, as upstream's layout does. Ten
 episodes are too few to compare with the 72.3 % upstream reports for this checkpoint.
 
-### Result: INT8 asym, 24 tasks × 10 episodes
-
-```bash
-N_EPISODES=10 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
-```
-
-Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`, 1/16 rescale, as exported on 2026-11-18;
-since overwritten by the VL-row IR) on the B70 (`GPU.0`), f16 inference precision (device default), seed 42, 5 lanes × 2 episodes per task, 16 actions per call, 720 steps (1,000 for
-`OpenDoubleDoor`), `MAX_PARALLEL=4`. Outputs are in `output_final/robocasa/rldx11_ov_int8asym/`.
-
-| | Value |
-|---|---|
-| **Success** | **72.9 % (175/240)** |
-| 95 % binomial interval | about ±5.6 points (67.3 % to 78.5 %) |
-| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile`, 71.4 % `any:fp8`; README 72.3 % |
-| Policy calls | 5,921 (mean 24.7 per episode) |
-| Wall time | about 60 min (17:31 to 18:31) |
-| Server errors / rejected requests | none |
-
-INT8 asym matches upstream: 72.9 % is between upstream's `compile` and `any:fp8` numbers, and both are
-well inside the interval. Ten episodes per task cannot resolve a gap of 1 to 2 points; that needs the
-full 50-episode run and an f16 run on the same protocol.
-
-By task family:
-
-| Family | Tasks | Success |
-|---|---|---|
-| Sink (faucet on/off, spout) | 3 | 100 % (30/30) |
-| Drawer (open/close) | 2 | 95.0 % (19/20) |
-| Microwave (on/off) | 2 | 95.0 % (19/20) |
-| Doors (open/close, single/double) | 4 | 77.5 % (31/40) |
-| Coffee (setup mug, serve mug, press button) | 3 | 66.7 % (20/30) |
-| Stove (on/off) | 2 | 60.0 % (12/20) |
-| Pick and place | 8 | 55.0 % (44/80) |
-
-Per task (mean policy calls over all episodes and over successful ones; the limit is 45 calls, 63 for
-`OpenDoubleDoor`):
-
-| Task | Success | Mean calls (all / success) |
-|---|---|---|
-| CloseDrawer | 10/10 | 12.5 / 12.5 |
-| CloseSingleDoor | 10/10 | 16.5 / 16.5 |
-| TurnOffMicrowave | 10/10 | 17.0 / 17.0 |
-| TurnOffSinkFaucet | 10/10 | 11.1 / 11.1 |
-| TurnOnSinkFaucet | 10/10 | 14.1 / 14.1 |
-| TurnSinkSpout | 10/10 | 10.2 / 10.2 |
-| CoffeePressButton | 9/10 | 11.8 / 8.1 |
-| OpenDrawer | 9/10 | 16.5 / 13.3 |
-| TurnOnMicrowave | 9/10 | 20.0 / 17.2 |
-| OpenDoubleDoor | 8/10 | 47.5 / 43.6 |
-| PnPCounterToCab | 8/10 | 23.6 / 18.2 |
-| PnPCounterToStove | 8/10 | 24.0 / 18.8 |
-| CoffeeServeMug | 7/10 | 27.0 / 19.3 |
-| OpenSingleDoor | 7/10 | 26.2 / 18.1 |
-| PnPCounterToSink | 7/10 | 30.8 / 24.7 |
-| PnPSinkToCounter | 7/10 | 24.1 / 15.1 |
-| PnPStoveToCounter | 7/10 | 24.6 / 15.9 |
-| TurnOnStove | 7/10 | 21.2 / 11.0 |
-| CloseDoubleDoor | 6/10 | 32.8 / 24.7 |
-| PnPCabToCounter | 5/10 | 33.9 / 22.8 |
-| TurnOffStove | 5/10 | 28.2 / 11.4 |
-| CoffeeSetupMug | 4/10 | 33.2 / 15.5 |
-| PnPMicrowaveToCounter | 2/10 | 40.3 / 21.5 |
-| PnPCounterToMicrowave | 0/10 | 45.0 / — |
-
-Observations:
-- Every one of the 65 failures ran to the step limit. None ended early, so failures are the policy not
-  finishing the task, not crashes or server faults.
-- The microwave pick-and-place tasks are the weak spot: `PnPCounterToMicrowave` 0/10 and
-  `PnPMicrowaveToCounter` 2/10. Whether this is INT8 or the checkpoint itself needs the f16 or torch run
-  on the same seeds.
-- Per lane (scene layout seed), success ranges from 31/48 (lane 0) to 39/48 (lane 3).
-- Per-task rates have n=10 (±about 30 points), so do not read single tasks as regressions.
-
 For a torch baseline on the 3090, use the upstream launcher unchanged:
 `N_GPUS=1 bash run_scripts/eval/robocasa_kitchen/eval_robocasa.sh RLWRLD/RLDX-1.1-FT-ROBOCASA` (`compile`, 5
 environments per process, then its swap chain). `N_EPISODES` and `TASK_LIMIT` work the same way for
@@ -850,17 +782,15 @@ smoke runs.
 ### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
 
 > Run on a second machine with a B70. Its outputs are on that machine; in this checkout
-> `output_final/robocasa/rldx11_ov_int8asym/` holds the 10-episode run above.
+> `output_final/robocasa/rldx11_ov_int8asym/` holds an earlier 10-episode run.
 
 ```bash
 N_EPISODES=50 bash $R rldx11_ov_int8asym exports/rldx11_robocasa_ov_a64_int8asym GPU.0
 ```
 
-Same export, device, f16 inference precision and protocol as the 10-episode run (the manifest is
-unchanged), 5 lanes × 10 episodes per task. The RoboCasa manifest does not record `vl_row_scale`, so it does
-not show whether this IR had the 1/16 or the 1/64 rescale. The run directory held no earlier episodes (every lane logged
-`Detected 0 recorded episode(s)`), so all 1,200 episodes were run fresh here instead of resuming the
-10-episode run. Outputs are in `output_final/robocasa/rldx11_ov_int8asym/` (`summary.csv`, and
+Export `exports/rldx11_robocasa_ov_a64_int8asym` (`int8_asym`) on the B70 (`GPU.0`), f16 inference
+precision (device default), seed 42, 5 lanes × 10 episodes per task, 16 actions per call, 720 steps
+(1,000 for `OpenDoubleDoor`). Outputs are in `output_final/robocasa/rldx11_ov_int8asym/` (`summary.csv`, and
 `simulation_results.csv`, `eval.log` and videos per task).
 
 | | Value |
@@ -878,64 +808,149 @@ numbers are inside the interval. A 1.3-point gap to `compile` is too small to re
 Upstream ran 5 environments per process, while this run used batch 1 per lane. Both setups use the
 same 1,200 scenes.
 
-By task family (the 10-episode column is the separate run above):
+By task family:
 
-| Family | Tasks | Success, 50 ep | Success, 10 ep |
-|---|---|---|---|
-| Drawer (open/close) | 2 | 95.0 % (95/100) | 95.0 % |
-| Sink (faucet on/off, spout) | 3 | 94.7 % (142/150) | 100 % |
-| Microwave (on/off) | 2 | 90.0 % (90/100) | 95.0 % |
-| Doors (open/close, single/double) | 4 | 85.5 % (171/200) | 77.5 % |
-| Coffee (setup mug, serve mug, press button) | 3 | 74.7 % (112/150) | 66.7 % |
-| Pick and place | 8 | 55.0 % (220/400) | 55.0 % |
-| Stove (on/off) | 2 | 31.0 % (31/100) | 60.0 % |
+| Family | Tasks | Success |
+|---|---|---|
+| Drawer (open/close) | 2 | 95.0 % (95/100) |
+| Sink (faucet on/off, spout) | 3 | 94.7 % (142/150) |
+| Microwave (on/off) | 2 | 90.0 % (90/100) |
+| Doors (open/close, single/double) | 4 | 85.5 % (171/200) |
+| Coffee (setup mug, serve mug, press button) | 3 | 74.7 % (112/150) |
+| Pick and place | 8 | 55.0 % (220/400) |
+| Stove (on/off) | 2 | 31.0 % (31/100) |
 
 Per task, sorted by success. The mean policy calls are given over all episodes and over successful
 ones. The limit is 45 calls, or 63 for `OpenDoubleDoor`:
 
-| Task | Success | Rate | Mean calls (all / success) | 10-ep run |
-|---|---|---|---|---|
-| CloseDrawer | 50/50 | 100 % | 12.1 / 12.1 | 10/10 |
-| TurnOffMicrowave | 50/50 | 100 % | 14.8 / 14.8 | 10/10 |
-| CloseSingleDoor | 49/50 | 98 % | 16.9 / 16.3 | 10/10 |
-| CoffeePressButton | 49/50 | 98 % | 8.8 / 8.1 | 9/10 |
-| TurnSinkSpout | 49/50 | 98 % | 9.3 / 8.6 | 10/10 |
-| TurnOffSinkFaucet | 47/50 | 94 % | 15.4 / 13.5 | 10/10 |
-| TurnOnSinkFaucet | 46/50 | 92 % | 17.8 / 15.4 | 10/10 |
-| OpenDrawer | 45/50 | 90 % | 16.6 / 13.5 | 9/10 |
-| CloseDoubleDoor | 44/50 | 88 % | 26.8 / 24.3 | 6/10 |
-| CoffeeServeMug | 42/50 | 84 % | 24.4 / 20.5 | 7/10 |
-| PnPCounterToSink | 42/50 | 84 % | 28.9 / 25.9 | 7/10 |
-| OpenDoubleDoor | 40/50 | 80 % | 48.0 / 44.2 | 8/10 |
-| TurnOnMicrowave | 40/50 | 80 % | 21.2 / 15.2 | 9/10 |
-| OpenSingleDoor | 38/50 | 76 % | 23.4 / 16.6 | 7/10 |
-| PnPSinkToCounter | 37/50 | 74 % | 24.1 / 16.8 | 7/10 |
-| PnPStoveToCounter | 34/50 | 68 % | 25.9 / 17.0 | 7/10 |
-| PnPCounterToCab | 28/50 | 56 % | 28.3 / 15.2 | 8/10 |
-| PnPCounterToStove | 26/50 | 52 % | 33.3 / 22.5 | 8/10 |
-| CoffeeSetupMug | 21/50 | 42 % | 33.0 / 16.5 | 4/10 |
-| PnPCabToCounter | 19/50 | 38 % | 35.6 / 20.3 | 5/10 |
-| TurnOnStove | 19/50 | 38 % | 33.5 / 14.7 | 7/10 |
-| PnPMicrowaveToCounter | 18/50 | 36 % | 36.0 / 20.1 | 2/10 |
-| PnPCounterToMicrowave | 16/50 | 32 % | 39.4 / 27.6 | 0/10 |
-| TurnOffStove | 12/50 | 24 % | 37.6 / 14.1 | 5/10 |
+| Task | Success | Rate | Mean calls (all / success) |
+|---|---|---|---|
+| CloseDrawer | 50/50 | 100 % | 12.1 / 12.1 |
+| TurnOffMicrowave | 50/50 | 100 % | 14.8 / 14.8 |
+| CloseSingleDoor | 49/50 | 98 % | 16.9 / 16.3 |
+| CoffeePressButton | 49/50 | 98 % | 8.8 / 8.1 |
+| TurnSinkSpout | 49/50 | 98 % | 9.3 / 8.6 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 15.4 / 13.5 |
+| TurnOnSinkFaucet | 46/50 | 92 % | 17.8 / 15.4 |
+| OpenDrawer | 45/50 | 90 % | 16.6 / 13.5 |
+| CloseDoubleDoor | 44/50 | 88 % | 26.8 / 24.3 |
+| CoffeeServeMug | 42/50 | 84 % | 24.4 / 20.5 |
+| PnPCounterToSink | 42/50 | 84 % | 28.9 / 25.9 |
+| OpenDoubleDoor | 40/50 | 80 % | 48.0 / 44.2 |
+| TurnOnMicrowave | 40/50 | 80 % | 21.2 / 15.2 |
+| OpenSingleDoor | 38/50 | 76 % | 23.4 / 16.6 |
+| PnPSinkToCounter | 37/50 | 74 % | 24.1 / 16.8 |
+| PnPStoveToCounter | 34/50 | 68 % | 25.9 / 17.0 |
+| PnPCounterToCab | 28/50 | 56 % | 28.3 / 15.2 |
+| PnPCounterToStove | 26/50 | 52 % | 33.3 / 22.5 |
+| CoffeeSetupMug | 21/50 | 42 % | 33.0 / 16.5 |
+| PnPCabToCounter | 19/50 | 38 % | 35.6 / 20.3 |
+| TurnOnStove | 19/50 | 38 % | 33.5 / 14.7 |
+| PnPMicrowaveToCounter | 18/50 | 36 % | 36.0 / 20.1 |
+| PnPCounterToMicrowave | 16/50 | 32 % | 39.4 / 27.6 |
+| TurnOffStove | 12/50 | 24 % | 37.6 / 14.1 |
 
 Observations:
 - All 339 failures ran to the step limit. No episode ended early, and nothing crashed or errored on the
   server.
 - The stove is the weakest family: `TurnOffStove` 24 %, `TurnOnStove` 38 %. A successful stove episode is
   short (about 14 calls), and every failure times out. The policy either turns the knob quickly or never
-  does. The 60 % in the 10-episode run came from a small sample.
-- Microwave pick and place is still weak (`PnPCounterToMicrowave` 32 %, `PnPMicrowaveToCounter` 36 %),
-  but not as bad as the 0/10 and 2/10 seen in the 10-episode run. Pick and place overall is 55.0 %, the
-  same as before.
+  does.
+- Microwave pick and place is also weak (`PnPCounterToMicrowave` 32 %, `PnPMicrowaveToCounter` 36 %).
+  Pick and place overall is 55.0 %.
 - Per lane (scene layout seed), success ranges from 166/240 (69.2 %, lane 3) to 177/240 (73.8 %, lane 2).
   This spread is within the per-lane noise (about ±5.7 points).
-- Episodes 0 and 1 of every lane use the same seeds as the 10-episode run. Here they scored 182/240
+- Episodes 0 and 1 of every lane use the same seeds as an earlier 10-episode run. Here they scored 182/240
   (75.8 %), against 175/240 (72.9 %) then, with the same export, seeds and protocol. So the closed loop
   is not bit-reproducible across runs. Differences of a few points between runs are expected.
 - This run alone cannot say whether the stove and microwave weakness comes from INT8 or from the
   checkpoint. That needs the f16 run (or torch) on the same protocol.
+
+### Result: INT8 sym, optimized IR + OV plugin patches, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_EPISODES=50 bash $R rldx11_ov_a128_opt_int8sym exports/rldx11_robocasa_ov_a128_opt_int8sym GPU.0
+```
+
+Export `exports/rldx11_robocasa_ov_a128_opt_int8sym` (`int8_sym`, VL-row rescale 1/64,
+`--hidden-alignment 128`, export optimizations) on the B70 (`GPU.0`) of this machine, served by the
+OpenVINO source build `2abe4c9` with Chon-Ming's plugin patches: the 71.8 ms configuration of
+[RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01). f16 inference
+precision (device default), same protocol as the INT8 asym runs: seed 42, 5 lanes × 10 episodes per task,
+16 actions per call, 720 steps (1,000 for `OpenDoubleDoor`). Outputs are in
+`output_final/robocasa/rldx11_ov_a128_opt_int8sym/`.
+
+| | Value |
+|---|---|
+| **Success** | **72.75 % (873/1,200)** |
+| 95 % binomial interval | about ±2.5 points (70.2 % to 75.3 %) |
+| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (-0.35 points), 71.4 % `any:fp8` (+1.35 points); README 72.3 % |
+| OV INT8 asym, unoptimized `_a64` IR, stock OpenVINO (second B70 machine) | 71.8 % (+0.95 points) |
+| Server errors | none (no error, traceback, NaN or inf in `server.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| INT8 sym (this run) vs upstream `compile` (73.1 %) | -0.35 points | 0.19 | 0.85 |
+| INT8 sym vs upstream `any:fp8` (71.4 %) | +1.35 points | 0.74 | 0.46 |
+| INT8 sym vs OV INT8 asym `_a64` (71.8 %) | +0.95 points | 0.55 | 0.58 |
+
+The fastest B70 configuration in this report reproduces upstream on the full protocol. This run changes
+several things at once against the INT8 asym run (sym weights, export optimizations, alignment 128, the
+plugin patches, and a different machine), so it cannot attribute effects to any one of them; it shows
+that together they cost no measurable accuracy. INT8 sym failed the `any:fp8` open-loop bar on the 1/16 IR
+(1.50e-1 max); its parity on this IR has not been checked, but closed loop shows no loss.
+
+By task family (INT8 asym from the previous section):
+
+| Family | Tasks | INT8 sym, optimized + patches | INT8 asym `_a64` |
+|---|---|---|---|
+| Drawer (open/close) | 2 | 94.0 % (94/100) | 95.0 % |
+| Sink (faucet on/off, spout) | 3 | 94.0 % (141/150) | 94.7 % |
+| Microwave (on/off) | 2 | 91.0 % (91/100) | 90.0 % |
+| Doors (open/close, single/double) | 4 | 87.5 % (175/200) | 85.5 % |
+| Coffee (setup mug, serve mug, press button) | 3 | 76.7 % (115/150) | 74.7 % |
+| Pick and place | 8 | 54.75 % (219/400) | 55.0 % |
+| Stove (on/off) | 2 | 38.0 % (38/100) | 31.0 % |
+
+Per task, sorted by INT8 sym success:
+
+| Task | INT8 sym | Rate | INT8 asym `_a64` |
+|---|---|---|---|
+| CloseDrawer | 50/50 | 100 % | 50/50 |
+| CloseSingleDoor | 50/50 | 100 % | 49/50 |
+| CoffeePressButton | 49/50 | 98 % | 49/50 |
+| TurnOffMicrowave | 49/50 | 98 % | 50/50 |
+| TurnOnSinkFaucet | 48/50 | 96 % | 46/50 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 47/50 |
+| TurnSinkSpout | 46/50 | 92 % | 49/50 |
+| OpenDoubleDoor | 44/50 | 88 % | 40/50 |
+| OpenDrawer | 44/50 | 88 % | 45/50 |
+| CloseDoubleDoor | 43/50 | 86 % | 44/50 |
+| TurnOnMicrowave | 42/50 | 84 % | 40/50 |
+| CoffeeServeMug | 40/50 | 80 % | 42/50 |
+| PnPSinkToCounter | 39/50 | 78 % | 37/50 |
+| OpenSingleDoor | 38/50 | 76 % | 38/50 |
+| PnPCounterToSink | 36/50 | 72 % | 42/50 |
+| PnPCounterToStove | 33/50 | 66 % | 26/50 |
+| PnPStoveToCounter | 31/50 | 62 % | 34/50 |
+| PnPCounterToCab | 29/50 | 58 % | 28/50 |
+| CoffeeSetupMug | 26/50 | 52 % | 21/50 |
+| PnPCabToCounter | 22/50 | 44 % | 19/50 |
+| TurnOnStove | 22/50 | 44 % | 19/50 |
+| PnPMicrowaveToCounter | 17/50 | 34 % | 18/50 |
+| TurnOffStove | 16/50 | 32 % | 12/50 |
+| PnPCounterToMicrowave | 12/50 | 24 % | 16/50 |
+
+Observations:
+- The weak tasks are the same as in the INT8 asym run: the stove (`TurnOffStove` 32 %, `TurnOnStove`
+  44 %), microwave pick and place (`PnPCounterToMicrowave` 24 %, `PnPMicrowaveToCounter` 34 %) and
+  `PnPCabToCounter` (44 %). Two different INT8 IRs agree on them, which points at the checkpoint; an f16 or
+  torch run on the same protocol is still needed to confirm.
+- Per task, sym is above asym on 11 tasks, equal on 4 and below on 9. The largest gaps go both ways
+  (`PnPCounterToStove` +7, `CoffeeSetupMug` +5, `PnPCounterToSink` -6), within the per-task noise (n=50,
+  about ±13 points).
+- Every family is within 2 points of the asym run except the stove (+7 points, n=100), which is the
+  family with the most run-to-run spread already (60 % vs 31 % between the asym 10- and 50-episode runs).
 
 ## f16 overflow: upstream's fix
 
@@ -1466,6 +1481,7 @@ Observations:
 | `RLDX-1/rldx11_ov_meeting_2026-12-03.md` | Notes for the 2026-12-03 sync with Chon-Ming (B390 comparison, questions, action items) |
 | Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 | `RLDX-1/output_final/gr1_tabletop/rldx11_gr1_ov_f16/` | Full-protocol GR-1 OV f16 run |
+| `RLDX-1/output_final/robocasa/rldx11_ov_a128_opt_int8sym/` | Full-protocol RoboCasa INT8 sym run, optimized IR + OV plugin patches |
 | `RLDX-1/output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` | Full-protocol GR-1 torch bf16 `compile` run (A100, upstream `eval_gr1.sh`) |
 
 ## TODO
@@ -1484,6 +1500,8 @@ Latency:
 - [ ] Try INT4 (`int4_sym --group-size 128 --ratio ...`) on the text MLPs, which are bandwidth-bound.
 - [x] Check smaller costs: `masked_scatter/NonZero`, Transpose/permute. Removed by the RoboCasa export
       optimizations (2026-12-01), along with fused SDPA for vision and text.
+- [x] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8sym` with the plugin patches, full
+      protocol: 72.75 % (873/1,200).
 - [ ] Closed-loop RoboCasa on `rldx11_robocasa_ov_a128_opt_int8asym` (and f16) before switching evals.
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
 - [x] Try Chon-Ming's plugin patches on the B70 (source build `2abe4c9`): INT8 asym 78.3 → 75.1 ms
@@ -1514,6 +1532,7 @@ frames, 24 kitchen tasks × 50 episodes, success 73.1 % `compile` / 71.4 % `any:
 - [ ] OV f16 on the B70, `N_EPISODES=10`, same protocol, to compare with INT8 asym.
 - [ ] Torch baseline on the RTX 3090 with upstream `eval_robocasa.sh` (`N_GPUS=1`).
 - [x] Full protocol (`N_EPISODES=50`) for INT8 asym: 71.8 % (861/1,200), second machine.
+- [x] Full protocol for INT8 sym on the optimized IR with the plugin patches: 72.75 % (873/1,200).
 - [ ] Full protocol (`N_EPISODES=50`) for f16, to compare with INT8 asym per task (stove, microwave PnP).
 - [x] Re-export with the VL-row rescale (2026-11-20) and re-run `bench` (106.8 / 86.5 / 89.1 ms).
 - [ ] Re-check parity on the unoptimized VL-row IRs (`_a64*`). Done for the optimized f16 and INT8 asym IRs.
