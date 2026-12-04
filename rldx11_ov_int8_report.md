@@ -57,7 +57,7 @@ The checkpoint row is for the LIBERO runs; RoboCasa and GR-1 have their own sect
 | Software | OpenVINO 2026.4.1 (pip), or the source build `2abe4c9` with Chon-Ming's plugin patches where a row says "+ OV plugin patches"; NNCF 3.4.0; RLDX-1 `v1.1.0` + the export code on `dev-1.1-chon-ming` |
 | Export | fp32 CPU trace → IR with FP16 weights, static shapes, batch 1 |
 
-### Pipeline
+### LIBERO pipeline
 
 ```bash
 cd ~/git/RLDX-1
@@ -86,7 +86,115 @@ The LIBERO IRs above were written to `/tmp` and no longer exist; write new ones 
 `dev-1.1-chon-ming` now also applies the 1/64 VL-row rescale and the export optimizations, so a re-export
 is not the IR measured in the LIBERO sections.
 
-## OpenVINO changes in `dev-1.1-chon-ming` vs `main`
+### Running latency and parity on a new machine
+
+These steps were checked on a fresh clone of `dev-1.1` without flash-attn, before the export
+optimizations. On the B70, `bench` gave 89.0 ms for INT8 asym and `parity` reproduced the numbers in
+[RoboCasa readiness](#robocasa-readiness-export-and-open-loop-precision-rldx-11-ft-robocasa)
+(max 6.64e-2, mean 9.2e-4, cos 0.99919). With `dev-1.1-chon-ming`, step 5 builds the optimized graph: expect
+the `_a64_opt` numbers of
+[RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01) instead (INT8 asym
+about 79 ms, parity max 9.95e-2). Copied `exports/rldx11_robocasa_ov_a64*` IRs are the unoptimized ones.
+
+Requirements: Linux x86_64 with `git` and [`uv`](https://docs.astral.sh/uv/), an Intel GPU with its
+compute runtime (driver) installed, and a user that can open `/dev/dri/renderD*` (usually the `render`
+group). No CUDA is needed. Disk: venv 6.5 GB, checkpoint 13 GB, and 12 GB (f16) or 5.7 GB (INT8) per IR.
+
+```bash
+# 1. Code: the fork's dev-1.1-chon-ming branch (upstream v1.1.0 lacks run_scripts/export and the export patches)
+git clone -b dev-1.1-chon-ming git@github.com:eugene123tw/RLDX-1.git ~/git/RLDX-1
+cd ~/git/RLDX-1
+
+# 2. Model venv. flash-attn needs CUDA to build and the export script runs PyTorch SDPA, so skip it
+uv sync --python 3.10 --no-install-package flash-attn
+# openvino/nncf are not in uv.lock: reinstall them after every later `uv sync` or `uv run`
+uv pip install --python .venv/bin/python openvino==2026.4.1 nncf==3.4.0
+
+# 3. The Intel GPU must be listed (e.g. ['CPU', 'GPU.0']); use its name for --ov-device below
+.venv/bin/python -c "import openvino as ov; print(ov.Core().available_devices)"
+
+# 4. Checkpoint (public, 13 GB, into ~/.cache/huggingface). bench and parity need it even for
+#    OpenVINO runs: config, processor and normalization stats are read from it
+.venv/bin/hf download RLWRLD/RLDX-1.1-FT-ROBOCASA
+
+# 5. Exports: copy them from a machine that has them ...
+rsync -a <host>:~/git/RLDX-1/exports/ exports/
+#    ... or build them here (CPU only, about 30 GB RAM, about 25 min for the f16 export)
+S=run_scripts/export/rldx_openvino.py
+.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA \
+    --hidden-alignment 64 --output exports/rldx11_robocasa_ov_a64
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a64 \
+    --output exports/rldx11_robocasa_ov_a64_int8 --mode int8_sym
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a64 \
+    --output exports/rldx11_robocasa_ov_a64_int8asym --mode int8_asym
+
+# 6. Parity fixtures and fp32 reference cache (76 MB); recording them needs CUDA and the simulator
+rsync -a <host>:~/git/RLDX-1/fixtures/ fixtures/
+
+# 7. Latency (no fixtures needed)
+mkdir -p results/ov_bench
+for d in rldx11_robocasa_ov_a64 rldx11_robocasa_ov_a64_int8 rldx11_robocasa_ov_a64_int8asym; do
+  .venv/bin/python $S bench --backend openvino --export-dir exports/$d --ov-device GPU.0 \
+      --ov-precision f16 --iters 50 --report results/ov_bench/robocasa_bench_$d.json
+done
+
+# 8. Parity against the cached fp32 reference; INT8 exits 1 because it misses the 5e-2 bar
+for d in rldx11_robocasa_ov_a64 rldx11_robocasa_ov_a64_int8asym; do
+  .venv/bin/python $S parity --export-dir exports/$d --fixtures fixtures/robocasa \
+      --ref-device cpu --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz \
+      --ov-devices GPU.0 --report results/ov_bench/robocasa_parity_$d.json
+done
+```
+
+Compare the parity output with the table in
+[RoboCasa readiness](#robocasa-readiness-export-and-open-loop-precision-rldx-11-ft-robocasa).
+`--torch-candidates` is left out because it needs CUDA; its calibration rows (torch bf16 and `any:fp8`)
+are already in that table.
+
+### RoboCasa closed loop on a fresh machine
+
+`run_scripts/export/eval_robocasa_openvino.sh` does not install anything. It checks the prerequisites
+first and stops with the missing step:
+
+1. **Repo, model venv, Intel GPU:** steps 1 to 3 of
+   [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine).
+   On a machine with CUDA, plain `uv sync --python 3.10` also works and installs flash-attn.
+2. **Simulator:** `INSTALL_FLASH_ATTN=0 bash run_scripts/eval/robocasa_kitchen/setup_robocasa.sh`.
+   It initializes the submodule, builds the venv with robosuite 1.5.1 and downloads about 5 GB of
+   kitchen assets.
+3. **Exports:** run `export` without `--observation`, then `quantize --mode int8_asym`; the commands
+   are in the script header. This needs only the CPU, about 30 GB of RAM and about 25 min, and it
+   downloads the checkpoint. No CUDA or recorded observations are needed: a blank observation gives
+   the same input layout as a recorded RoboCasa one (checked against the existing export). Recorded
+   fixtures are needed only for `parity`. Copying an existing export directory also works.
+
+Disk needed: about 40 GB (checkpoint 13 GB, f16 IR 12 GB, INT8 IR 5.7 GB, assets and venv about 10 GB).
+
+### GR-1 closed loop on a fresh machine
+
+`run_scripts/export/eval_gr1_openvino.sh` also installs nothing and stops with the missing step:
+
+1. **Repo, model venv, Intel GPU:** steps 1 to 3 of
+   [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine).
+2. **Simulator:** `INSTALL_FLASH_ATTN=0 bash run_scripts/eval/gr1_tabletop/setup_gr1.sh`. It checks out
+   the `robocasa-gr1-tabletop-tasks` submodule, applies the determinism and reset-settle patches, builds
+   the venv with robosuite 1.5.1 and downloads the tabletop assets. The patches edit the submodule, so
+   `git pull` does not bring them.
+3. **Checkpoint:** `.venv/bin/hf download RLWRLD/RLDX-1.1-FT-GR1`. The GR-1 README warns that
+   `max_num_embodiments` in `config.json` can disagree with the weights; check the first dimension of
+   `action_model.action_decoder.layer1.W` before exporting.
+4. **Exports:** `export` with the new rescale, then `quantize --mode int8_sym` and `--mode int8_asym`
+   (commands in the **Steps** of the [GR-1 section](#gr-1-tabletop-rldx-11-ft-gr1-validation-plan) and in
+   the script header). CPU only, about 30 GB of RAM.
+
+## Fixes and improvements
+
+Everything changed to export RLDX-1.1 to OpenVINO, keep it finite in f16 and make it faster: the code
+changes on the branch, upstream's f16 overflow fix and the RoboCasa export optimizations with their
+measurements. Chon-Ming's OpenVINO plugin patches are measured in the last subsection but live in OpenVINO,
+not in RLDX-1.
+
+### OpenVINO changes in `dev-1.1-chon-ming` vs `main`
 
 `git diff main...dev-1.1-chon-ming`: 16 files, of which 9 are model/planner source, 4 are export and
 eval scripts, and the rest are reports and `.gitattributes`. The model changes are all exact in fp32 (or
@@ -144,6 +252,280 @@ noise.
 DynamicQuantize fusion, oneDNN) live in the OpenVINO source build `2abe4c9`, not in RLDX-1. The same IRs
 run on that build give a further -4 % (B70) to -8 % (B390) for INT8 asym. His IR rewrites were not ported:
 they match node names, width 1152 and bf16 constants, so they do not apply to our f16 IR.
+
+### f16 overflow: upstream's fix
+
+RLWRLD confirmed the overflow is expected on every released RLDX-1.1 checkpoint and located it. It
+is not in the state and action tokens. The MSAT single-stream blocks run one sequence of 64 cognition
+tokens followed by the time, state and action tokens. The cognition tokens enter through
+`action_model.model.vl_proj_to_sa`, and a few of its output channels (channel 42 is the largest) have
+large weights. Only the cognition rows exceed the f16 range. The state and action rows stay below
+about 2k. Upstream's fp32 peaks on synthetic inputs: RoboCasa 58k to 66k, LIBERO about 84k, GR-1 up
+to 385k. Ours (73k to 111k) are in line.
+
+The output reads only the state and action rows, and the cognition rows reach them only through each
+block's pre-norm, a LayerNorm without affine parameters. So the cognition rows can live at a smaller
+scale. The export (`rldx_openvino.py export`, `--vl-row-scale`, default 1/64) now does:
+
+1. Multiply the weight and bias of `vl_proj_to_sa` by s = 1/64 (`MSAT.rescale_vl_rows`).
+2. In each of the 8 single-stream blocks, scale the residual update per row before the add:
+   `x = x + r * F(LN(x))`, with r = s for the 64 cognition rows and 1 for the rest
+   (`SingleStreamBlock(row_scale=...)`).
+
+The only change in exact arithmetic is the norm eps on the cognition rows (effectively eps / s²).
+Upstream's numbers: fp32 relative difference at most 1.6e-6; GR-1 peak 385k down to about 6k; f16 vs
+fp32 0.08 % to 0.11 % relative L2 (their bf16 path: 0.7 % to 1.0 %). Our synthetic check of the code
+(cognition rows pushed to 162k): fp32 relative difference 2e-7, the original gives non-finite f16
+outputs, the rescaled one 7e-4 relative L2. The state and action rows are untouched.
+
+Compared with the 1/16 rescale of the earlier IRs (see [Precision](#precision)): 1/16 would leave GR-1
+at about 24k. The new
+recipe also touches one layer's weights instead of every writer to the stream, and leaves the double
+blocks alone. The export prints the single-stream peaks split into cognition rows
+(`<msat.single.vl_rows>`) and state/action rows (`<msat.single.sa_rows>`), before and after the
+rescale, and warns if anything is still above the f16 limit.
+
+Upstream also asked that the backbone `LayerNorm` / `RMSNorm` variance stays in fp32: the residual
+stream peaks around 12k, which fits f16, but its square does not. The OV GPU plugin already does this.
+On the RoboCasa f16 IR every norm compiles to a fused `rms` (197) or `MVN` (156) kernel, and a
+stand-alone test at 12k magnitude stays finite with about 4e-4 relative L2 error.
+
+### RoboCasa export optimizations from Chon-Ming (2026-12-01)
+
+**Source.** The optimizations in this section are Chon-Ming's; we ported them into RLDX-1 and measured them.
+They come from his OpenVINO workspace for the same checkpoint, shared with us as
+`RLWRLD-RLDX-1.1-ROBOCASA-main` (pinned to RLDX-1 `v1.1.0` like our `dev-1.1`; "RLWRLD" in the repo name is
+the model's publisher, not the author of the optimizations). It exports two bf16 graphs
+(`backbone`, `denoise`) with `torch.export`, applies its fixes as runtime monkey-patches and IR rewrites, and
+measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
+`v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead (commit
+`90069e3` on `dev-1.1-chon-ming`). Their IR
+rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
+Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 and B70 "+ OV plugin patches"
+rows (source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
+
+| Chon-Ming's workspace | Ours | Where |
+|---|---|---|
+| Export patches 2, 4, 5, 6a (needed to convert) | already in `dev-1.1`, or not needed by our `ov.convert_model` trace | — |
+| Export patch 1: `masked_scatter` → static `index_copy` | `masked_scatter_rows`: gathers each selected row by its rank, no `NonZero`; used for the image scatter and the layer-4 motion-slot insert | `layer_wrapper.py`, `adapter.py` |
+| Export patch 3: one batched SDPA over the 12 images | batched attention when all images have the same length, called as a direct 4D `F.scaled_dot_product_attention` | `modeling_qwen3_vl.py` |
+| IR Fix 1 + 2: fold the qkv split into the MatMul | `Qwen3VLVisionAttention.split_qkv()`: three exact q/k/v projections, applied by `export` (`--no-split-vision-qkv` to skip) | `modeling_qwen3_vl.py`, `rldx_openvino.py` |
+| IR Fix 4: boolean SDPA masks → additive | additive float mask in the text attention, and KV heads expanded instead of `enable_gqa` | `qwen3vl_execution.py` |
+| K-pad every MLP K to 128 | `--hidden-alignment 128` (we already exported with 64) | `export` flag |
+| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | B390 and B70: OpenVINO source build `2abe4c9` with the patches, same IRs (no re-export) | build tree via `PYTHONPATH` / `LD_LIBRARY_PATH` |
+
+Every change is exact in fp32: q/k/v split 0.0, batched vs per-image attention 0.0, static scatter
+`torch.equal`, OV CPU f32 vs torch fp32 still 1.1e-3. The scatter and attention changes also run in eager
+torch (same results); only the q/k/v split is export-only.
+
+**What OpenVINO GPU needs to fuse attention.** The first build of these changes was about 3 % *slower*
+(f16 110.5 ms, INT8 asym 91.3 ms). Per-op profiling showed no fused SDPA kernel at all: every attention had
+been decomposed into MatMul + Softmax + Transpose. Stand-alone tests on the B70 pin down the rule: the GPU
+plugin keeps `ScaledDotProductAttention` as its fused kernel only for **4D** inputs with a **non-boolean**
+mask.
+
+| SDPA in the IR | Fused on GPU? |
+|---|---|
+| MSAT `[1,24,82,64]`, no mask | yes |
+| vision batched, 4D `[12,16,256,72]` | yes |
+| vision batched, 5D `[12,16,1,256,72]` (traced through the transformers SDPA wrapper) | no |
+| text, 5D GQA `[1,8,4,303,128]`, boolean mask (`enable_gqa=True`; also in the old IR) | no |
+| text, 5D GQA, float mask | no |
+
+So the text attention had never run fused, even in the original IR. Calling SDPA directly for the batched
+vision path and expanding KV heads (`repeat_interleave`) for the text path makes all 93 attentions 4D with a
+float mask, and all of them fused.
+
+**Graph** (RoboCasa, batch 1, both alignments give the same counts):
+
+| | `_a64` (before) | `_a64_opt` / `_a128_opt` |
+|---|---|---|
+| Ops | 17,411 | 16,449 |
+| `ScaledDotProductAttention` | 390 (324 vision, 18 text, 48 MSAT) | 93 (27, 18, 48) |
+| `NonZero` (dynamic output shape) | 2 | 0 |
+| `Transpose` | 770 | 558 |
+| `MatMul` | 454 | 508 (+54 from the q/k/v split) |
+
+**GPU profile** (`PERF_COUNT`, f16, device time per call, top op types;
+`physical-ai-studio/tmp_scripts/rldx11_ov_profile_ops.py`):
+
+| Op type | `_a64` | `_a64_opt` |
+|---|---|---|
+| FullyConnected | 64.5 ms | 65.3 ms |
+| SDPA (fused) | 3.9 ms | 6.0 ms (now includes the text layers) |
+| Transpose | 4.8 ms | 4.0 ms |
+| NonZero | 4.5 ms | — |
+| MatMul (unfused attention) | 3.6 ms | — |
+| ScatterElementsUpdate | 3.2 ms | 3.2 ms (target of Chon-Ming's plugin patch 1) |
+| Crop + Split (qkv split, per-image loop) | 3.5 ms | 0.3 ms |
+| **Total device time** | **100.5 ms** | **90.1 ms** |
+
+**Latency**, B70 `bench` (median `get_action`, 2 × 50 calls after 10 warm-up, recorded fixture `000000`):
+
+| IR | get_action | model | vs before |
+|---|---|---|---|
+| f16 `_a64` (before) | 107.3 ms | 105.8 ms | |
+| f16 `_a64_opt` | **97.4 ms** | 95.9 ms | -9.2 % |
+| f16 `_a128_opt` | 97.6 ms | 96.0 ms | -9.0 % |
+| INT8 asym `_a64_int8asym` (before) | 89.7 ms | 88.2 ms | |
+| INT8 asym `_a64_opt_int8asym` | 79.0 ms | 77.5 ms | -11.9 % |
+| INT8 asym `_a128_opt_int8asym` | **78.3 ms** | 76.8 ms | -12.7 % |
+| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **71.8 ms** | 70.3 ms | -17.2 % vs 1/16 `_a64_int8` (86.7 ms) |
+| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **75.1 ms** | 73.6 ms | -16.3 % (-4.1 % vs `_a128_opt_int8asym`) |
+
+The two plugin-patch rows (2026-12-03, 2 × 50 calls, repeats 71.7 / 71.9 and 75.1 / 75.1 ms) run the same
+IRs on the OpenVINO source build `2abe4c9` with Chon-Ming's plugin patches. The optimized INT8 sym IR has
+not been benched on stock OpenVINO on the B70, so its row is compared with the 1/16 sym IR (2026-11-18,
+recorded observation). Sym is 3.3 ms faster than asym (B390 with the patches: 8.0 ms).
+
+`--hidden-alignment 128` brings nothing in f16 and about 1 % in INT8: 64 already avoided the slow INT8
+fallback, so Chon-Ming's K-pad gain was already in our baseline.
+
+**Open-loop parity**, 32 RoboCasa fixtures vs the cached torch fp32 reference, B70 f16 precision:
+
+| IR | max \|diff\| | mean \|diff\| | min cosine | Bar |
+|---|---|---|---|---|
+| f16 `_a64` (before, 1/16 IR) | 2.77e-2 | 2.0e-4 | 0.99987 | |
+| f16 `_a64_opt` | 2.97e-2 | 2.02e-4 | 0.99985 | f16: PASS |
+| f16 `_a128_opt` | 2.87e-2 | 2.04e-4 | 0.99986 | f16: PASS |
+| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 6.64e-2 | 9.2e-4 | 0.99919 | |
+| INT8 asym `_a64_opt_int8asym` | 9.95e-2 | 8.89e-4 | 0.99871 | `any:fp8`: PASS |
+| INT8 asym `_a128_opt_int8asym` | 8.34e-2 | 9.06e-4 | 0.99879 | `any:fp8`: PASS |
+
+f16 is unchanged. INT8 asym has the same mean error but a higher worst case than the earlier 1/16 IR, still
+inside upstream `any:fp8` (1.34e-1 / 1.09e-3 / 0.99698). The "before" rows predate the VL-row rescale, so
+part of the INT8 max difference may come from the rescale recipe rather than these changes.
+
+**Comparison with Chon-Ming's numbers.** His per-stage breakdown on the B390 iGPU (separate graphs, bf16
+and INT8, with and without his plugin patches) is not in the workspace README, which only reports the B580.
+Only the two B390 columns compare like for like; the B70 and B580 columns show the same stages on
+discrete GPUs.
+
+| Column | Device | Memory | What is timed | OpenVINO |
+|---|---|---|---|---|
+| Chon-Ming, B390 | Robinson: Panther Lake, Arc B390 iGPU (12 Xe3 cores) | shared, 9600 MT/s (about 154 GB/s if 128-bit) | `backbone` + `denoise` graphs, summed | source build `2abe4c9`; plugin patches in the last stage |
+| Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
+| Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
+| Chon-Ming, B580 | `arl`: Arc B580 dGPU (workspace README) | dedicated, 12 GB | `backbone` only | source build `2abe4c9` |
+
+Percentages are against the stock row of the same column.
+
+| Precision | Stage | Chon-Ming, B390 | Ours, B390 | Ours, B70 | Chon-Ming, B580 |
+|---|---|---|---|---|---|
+| bf16 / f16 | stock | 262 + 96 = 358 ms | 395.1 ms (1/16 IR, 2026-11-18) | 107.3 ms | 121.9 ms |
+| | + export optimizations | 230 + 96 = 326 ms (-8.9 %) | **368.7 ms (-6.7 %)** | **97.4 ms (-9.2 %)** | 98.1 ms (-19.5 %) |
+| | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | **346.1 ms (-12.4 %)** | not measured | not reported |
+| INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | 86.7 ms (1/16 IR, 2026-11-18) | — |
+| | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | not measured | — |
+| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | **71.8 ms (-17.2 %)** | — |
+| INT8 asym | stock | — | 283.0 ms | 89.7 ms | — |
+| | + export optimizations | — | **251.7 ms (-11.1 %)** | **78.3 ms (-12.7 %)** | — |
+| | + OV plugin patches | 197.8 ms | **232.6 ms (-17.8 %)** | **75.1 ms (-16.3 %)** | — |
+
+Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), INT8 sym 203.9 → 153.8 → 137 ms
+(-24.6 %, then -10.9 %). Their `denoise` does not change with either stage.
+
+- The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
+  fused before.
+- With the plugin patches, f16 on the B390 gains another -6.1 % (368.7 → 346.1 ms), against -4.6 % for
+  Chon-Ming (326 → 311 ms). Against stock: -12.4 % for us, -13.1 % for them.
+- Chon-Ming's INT8 export-optimization step includes K-pad; without it, the int8 GEMMs with K = 4304 and 10928
+  fall back to bf16/f16 (his `metadata.json`). Our stock IR already had `--hidden-alignment 64`, so that gain is
+  in our stock number, not in our export-optimization step.
+- Their plugin patches add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
+  (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
+  Measured on the B70: INT8 asym 78.3 → 75.1 ms (-4.1 %), against -7.6 % on the B390. No B70 profile
+  with the patches yet.
+- INT8 sym failed the `any:fp8` parity bar on the 1/16 IR (1.50e-1 max), but in closed loop the optimized
+  INT8 sym IR with the plugin patches scores 72.8 % on the full RoboCasa protocol, 1 point above INT8 asym
+  (see [INT8 sym, full protocol](#result-int8-sym-full-protocol-24-tasks--50-episodes)).
+
+**Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
+inference precision (device default), fixture `000000`. The INT8 asym "before" IR is the 1/16 one
+that gave 290.7 ms on 2026-11-18; it was re-measured on an idle machine (1 × 30 calls). The f16 and
+INT8 sym "before" rows are the 2026-11-18 numbers from the RoboCasa latency table (1/16 IRs, not
+re-measured). The optimized rows are 2 × 50 calls; f16 and INT8 sym were measured on 2026-12-02.
+
+| IR | get_action | model | GPU device time (`PERF_COUNT`) |
+|---|---|---|---|
+| f16 `_a64` (before, 1/16 IR, 2026-11-18) | 395.1 ms | 393.6 ms | — |
+| f16 `_a128_opt` | **368.7 ms (-6.7 %)** | 367.2 ms | — |
+| INT8 sym `_a64_int8` (before, 1/16 IR, 2026-11-18) | 279.0 ms | 277.5 ms | — |
+| INT8 sym `_a128_opt_int8sym` | **247.9 ms (-11.1 %)** | 246.4 ms | — |
+| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 283.0 ms | 281.5 ms | 273.1 ms |
+| INT8 asym `_a128_opt_int8asym` | **251.7 ms (-11.1 %)** | 250.2 ms | 242.1 ms |
+| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **224.6 ms (-9.4 %)** | 223.1 ms | — |
+| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **232.6 ms (-7.6 %)** | 231.0 ms | — |
+| f16 `_a128_opt`, + OV plugin patches | **346.1 ms (-6.1 %)** | 344.7 ms | — |
+
+The last three rows (2026-12-03, 2 × 50 calls; f16 repeats 346.2 / 346.0 ms) run the same IRs on a source
+build of OpenVINO at `2abe4c9` with Chon-Ming's plugin patches, through `PYTHONPATH`/`LD_LIBRARY_PATH`
+pointing at the build tree; no re-export. Their percentages are against the optimized rows above. Against
+the stock IRs: f16 395.1 → 346.1 ms (-12.4 %), INT8 sym 279.0 → 224.6 ms (-19.5 %), INT8 asym 283.0 →
+232.6 ms (-17.8 %).
+
+- f16 gains less than INT8: -26.4 ms (-6.7 %) against about -31 ms (-11 %) for both INT8 IRs. On the
+  B70 it is -9 % vs -13 %. The f16 IRs on the B390 have not been profiled, so the breakdown is unknown.
+  The plugin patches add a similar step to all three: f16 -6.1 %, INT8 sym -9.4 %, INT8 asym -7.6 %.
+- The 2026-11-18 asym number (290.7 ms) was 3 % above the idle re-measurement (283.0 ms). If the f16
+  and sym "before" numbers are inflated the same way, their gains are overstated by up to 3 points.
+- INT8 sym is 3.8 ms faster than asym here, as on the B70 (about 3 ms). Its parity on the optimized IR
+  has not been checked; on the 1/16 IR it failed the `any:fp8` bar (1.50e-1 max).
+
+Device time per call by op type (`/tmp/ov_prof_types.py <export> <fixture>`, mean of 10 calls):
+
+| Op type | `_a64_int8asym` | `_a128_opt_int8asym` |
+|---|---|---|
+| FullyConnectedCompressed (INT8 GEMM) | 141.4 ms | 141.6 ms |
+| Transpose | 25.6 ms | 21.5 ms |
+| DynamicQuantize | 16.0 ms | 15.9 ms |
+| SDPA (fused, `ocl::sdpa::opt`) | 12.8 ms | 15.6 ms (now includes the text layers) |
+| Crop + Split | 14.5 ms | 1.1 ms |
+| MatMul + Softmax (unfused attention) | 11.0 ms | 0.4 ms |
+| ScatterElementsUpdate | 10.9 ms | 10.8 ms |
+| NonZero | 4.8 ms | — |
+| **Total device time** | **273.1 ms** | **242.1 ms** |
+
+- The gain (-11 %) is close to the B70's (-12.7 %), and it comes from the same ops.
+- Discard the first measurement of 342.5 ms. It was taken right after the export and quantize on the
+  same box, and three idle-machine runs since gave 251.7 to 251.8 ms. Bench the B390 on an idle machine:
+  it shares its 30 GB of RAM with the GPU, and swap was in use after the export.
+- The remaining gap to Chon-Ming's 197.8 ms (INT8 asym, all patches, Robinson with 9600 MT/s memory, bf16
+  graphs) lies in the ops their plugin patches target:
+  - ScatterElementsUpdate still runs the reference kernel (3 × 3.6 ms; patch 1).
+  - DynamicQuantize runs as 421 separate kernels (patches 3 and 4).
+  - The INT8 GEMMs take 141.6 ms (patch 5, worth about 8 % of the backbone on their box).
+- 20.5 ms of `permute_ref` Transposes remain, the largest (6.7 ms) in the motion block's
+  `stss_transformation`.
+- Every SDPA reports `ocl::sdpa::opt` in the profile. That is the name of the SDPA implementation, which
+  holds both the generic OpenCL kernels and the XMX micro kernel that patch 2 retunes, so the profile does
+  not show which of the two ran. A kernel trace or a debug build of OpenVINO is needed to tell.
+
+**Commands.**
+
+```bash
+cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
+.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA --observation fixtures/robocasa/000000 \
+    --hidden-alignment 128 --output exports/rldx11_robocasa_ov_a128_opt
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt \
+    --output exports/rldx11_robocasa_ov_a128_opt_int8asym --mode int8_asym
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt \
+    --output exports/rldx11_robocasa_ov_a128_opt_int8sym --mode int8_sym
+# Run once per IR (_a128_opt, _a128_opt_int8sym, _a128_opt_int8asym)
+.venv/bin/python $S bench --backend openvino --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym \
+    --ov-device GPU.0 --observation fixtures/robocasa/000000 --iters 50
+.venv/bin/python $S parity --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym --fixtures fixtures/robocasa \
+    --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz --ov-devices GPU.0 --atol 0.15
+```
+
+Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took about 3 min on this machine.
+
+**Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Done 2026-12-04: full-protocol closed
+loop of the INT8 sym IR with the plugin patches on the B70 (72.8 %). Not done yet: closed-loop RoboCasa on
+the optimized f16 and INT8 asym IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
+INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
+B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
+patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms) and f16 on the B390 (346.1 ms).
 
 ## Precision
 
@@ -396,305 +778,6 @@ for d in rldx11_robocasa_ov_a64 rldx11_robocasa_ov_a64_int8 rldx11_robocasa_ov_a
 done
 ```
 
-## Running latency and parity on a new machine
-
-These steps were checked on a fresh clone of `dev-1.1` without flash-attn, before the export
-optimizations. On the B70, `bench` gave 89.0 ms for INT8 asym and `parity` reproduced the numbers above
-(max 6.64e-2, mean 9.2e-4, cos 0.99919). With `dev-1.1-chon-ming`, step 5 builds the optimized graph: expect
-the `_a64_opt` numbers of
-[RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01) instead (INT8 asym
-about 79 ms, parity max 9.95e-2). Copied `exports/rldx11_robocasa_ov_a64*` IRs are the unoptimized ones.
-
-Requirements: Linux x86_64 with `git` and [`uv`](https://docs.astral.sh/uv/), an Intel GPU with its
-compute runtime (driver) installed, and a user that can open `/dev/dri/renderD*` (usually the `render`
-group). No CUDA is needed. Disk: venv 6.5 GB, checkpoint 13 GB, and 12 GB (f16) or 5.7 GB (INT8) per IR.
-
-```bash
-# 1. Code: the fork's dev-1.1-chon-ming branch (upstream v1.1.0 lacks run_scripts/export and the export patches)
-git clone -b dev-1.1-chon-ming git@github.com:eugene123tw/RLDX-1.git ~/git/RLDX-1
-cd ~/git/RLDX-1
-
-# 2. Model venv. flash-attn needs CUDA to build and the export script runs PyTorch SDPA, so skip it
-uv sync --python 3.10 --no-install-package flash-attn
-# openvino/nncf are not in uv.lock: reinstall them after every later `uv sync` or `uv run`
-uv pip install --python .venv/bin/python openvino==2026.4.1 nncf==3.4.0
-
-# 3. The Intel GPU must be listed (e.g. ['CPU', 'GPU.0']); use its name for --ov-device below
-.venv/bin/python -c "import openvino as ov; print(ov.Core().available_devices)"
-
-# 4. Checkpoint (public, 13 GB, into ~/.cache/huggingface). bench and parity need it even for
-#    OpenVINO runs: config, processor and normalization stats are read from it
-.venv/bin/hf download RLWRLD/RLDX-1.1-FT-ROBOCASA
-
-# 5. Exports: copy them from a machine that has them ...
-rsync -a <host>:~/git/RLDX-1/exports/ exports/
-#    ... or build them here (CPU only, about 30 GB RAM, about 25 min for the f16 export)
-S=run_scripts/export/rldx_openvino.py
-.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA \
-    --hidden-alignment 64 --output exports/rldx11_robocasa_ov_a64
-.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a64 \
-    --output exports/rldx11_robocasa_ov_a64_int8 --mode int8_sym
-.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a64 \
-    --output exports/rldx11_robocasa_ov_a64_int8asym --mode int8_asym
-
-# 6. Parity fixtures and fp32 reference cache (76 MB); recording them needs CUDA and the simulator
-rsync -a <host>:~/git/RLDX-1/fixtures/ fixtures/
-
-# 7. Latency (no fixtures needed)
-mkdir -p results/ov_bench
-for d in rldx11_robocasa_ov_a64 rldx11_robocasa_ov_a64_int8 rldx11_robocasa_ov_a64_int8asym; do
-  .venv/bin/python $S bench --backend openvino --export-dir exports/$d --ov-device GPU.0 \
-      --ov-precision f16 --iters 50 --report results/ov_bench/robocasa_bench_$d.json
-done
-
-# 8. Parity against the cached fp32 reference; INT8 exits 1 because it misses the 5e-2 bar
-for d in rldx11_robocasa_ov_a64 rldx11_robocasa_ov_a64_int8asym; do
-  .venv/bin/python $S parity --export-dir exports/$d --fixtures fixtures/robocasa \
-      --ref-device cpu --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz \
-      --ov-devices GPU.0 --report results/ov_bench/robocasa_parity_$d.json
-done
-```
-
-Compare the parity output with the table above. `--torch-candidates` is left out because it needs CUDA;
-its calibration rows (torch bf16 and `any:fp8`) are already in the table.
-
-## RoboCasa export optimizations from Chon-Ming (2026-12-01)
-
-**Source.** The optimizations in this section are Chon-Ming's; we ported them into RLDX-1 and measured them.
-They come from his OpenVINO workspace for the same checkpoint, shared with us as
-`RLWRLD-RLDX-1.1-ROBOCASA-main` (pinned to RLDX-1 `v1.1.0` like our `dev-1.1`; "RLWRLD" in the repo name is
-the model's publisher, not the author of the optimizations). It exports two bf16 graphs
-(`backbone`, `denoise`) with `torch.export`, applies its fixes as runtime monkey-patches and IR rewrites, and
-measures on an Arc B580 (README) and on iGPUs (B390 / ptl-test). Upstream RLDX-1 itself has no commits after
-`v1.1.0`, so there was nothing to merge; the changes were ported into the RLDX-1 source instead (commit
-`90069e3` on `dev-1.1-chon-ming`). Their IR
-rewrites match node names, a fixed width (1152) and bf16 constants, so they do not apply to our f16 IR.
-Their OpenVINO plugin patches (`patches/ov/`) are applied only in the B390 and B70 "+ OV plugin patches"
-rows (source build `2abe4c9`); everything else below is stock pip OpenVINO 2026.4.1.
-
-| Chon-Ming's workspace | Ours | Where |
-|---|---|---|
-| Export patches 2, 4, 5, 6a (needed to convert) | already in `dev-1.1`, or not needed by our `ov.convert_model` trace | — |
-| Export patch 1: `masked_scatter` → static `index_copy` | `masked_scatter_rows`: gathers each selected row by its rank, no `NonZero`; used for the image scatter and the layer-4 motion-slot insert | `layer_wrapper.py`, `adapter.py` |
-| Export patch 3: one batched SDPA over the 12 images | batched attention when all images have the same length, called as a direct 4D `F.scaled_dot_product_attention` | `modeling_qwen3_vl.py` |
-| IR Fix 1 + 2: fold the qkv split into the MatMul | `Qwen3VLVisionAttention.split_qkv()`: three exact q/k/v projections, applied by `export` (`--no-split-vision-qkv` to skip) | `modeling_qwen3_vl.py`, `rldx_openvino.py` |
-| IR Fix 4: boolean SDPA masks → additive | additive float mask in the text attention, and KV heads expanded instead of `enable_gqa` | `qwen3vl_execution.py` |
-| K-pad every MLP K to 128 | `--hidden-alignment 128` (we already exported with 64) | `export` flag |
-| OV plugin patches (ScatterElementsUpdate, Xe3 SDPA tiles, DynamicQuantize fusion, oneDNN) | B390 and B70: OpenVINO source build `2abe4c9` with the patches, same IRs (no re-export) | build tree via `PYTHONPATH` / `LD_LIBRARY_PATH` |
-
-Every change is exact in fp32: q/k/v split 0.0, batched vs per-image attention 0.0, static scatter
-`torch.equal`, OV CPU f32 vs torch fp32 still 1.1e-3. The scatter and attention changes also run in eager
-torch (same results); only the q/k/v split is export-only.
-
-**What OpenVINO GPU needs to fuse attention.** The first build of these changes was about 3 % *slower*
-(f16 110.5 ms, INT8 asym 91.3 ms). Per-op profiling showed no fused SDPA kernel at all: every attention had
-been decomposed into MatMul + Softmax + Transpose. Stand-alone tests on the B70 pin down the rule: the GPU
-plugin keeps `ScaledDotProductAttention` as its fused kernel only for **4D** inputs with a **non-boolean**
-mask.
-
-| SDPA in the IR | Fused on GPU? |
-|---|---|
-| MSAT `[1,24,82,64]`, no mask | yes |
-| vision batched, 4D `[12,16,256,72]` | yes |
-| vision batched, 5D `[12,16,1,256,72]` (traced through the transformers SDPA wrapper) | no |
-| text, 5D GQA `[1,8,4,303,128]`, boolean mask (`enable_gqa=True`; also in the old IR) | no |
-| text, 5D GQA, float mask | no |
-
-So the text attention had never run fused, even in the original IR. Calling SDPA directly for the batched
-vision path and expanding KV heads (`repeat_interleave`) for the text path makes all 93 attentions 4D with a
-float mask, and all of them fused.
-
-**Graph** (RoboCasa, batch 1, both alignments give the same counts):
-
-| | `_a64` (before) | `_a64_opt` / `_a128_opt` |
-|---|---|---|
-| Ops | 17,411 | 16,449 |
-| `ScaledDotProductAttention` | 390 (324 vision, 18 text, 48 MSAT) | 93 (27, 18, 48) |
-| `NonZero` (dynamic output shape) | 2 | 0 |
-| `Transpose` | 770 | 558 |
-| `MatMul` | 454 | 508 (+54 from the q/k/v split) |
-
-**GPU profile** (`PERF_COUNT`, f16, device time per call, top op types;
-`physical-ai-studio/tmp_scripts/rldx11_ov_profile_ops.py`):
-
-| Op type | `_a64` | `_a64_opt` |
-|---|---|---|
-| FullyConnected | 64.5 ms | 65.3 ms |
-| SDPA (fused) | 3.9 ms | 6.0 ms (now includes the text layers) |
-| Transpose | 4.8 ms | 4.0 ms |
-| NonZero | 4.5 ms | — |
-| MatMul (unfused attention) | 3.6 ms | — |
-| ScatterElementsUpdate | 3.2 ms | 3.2 ms (target of Chon-Ming's plugin patch 1) |
-| Crop + Split (qkv split, per-image loop) | 3.5 ms | 0.3 ms |
-| **Total device time** | **100.5 ms** | **90.1 ms** |
-
-**Latency**, B70 `bench` (median `get_action`, 2 × 50 calls after 10 warm-up, recorded fixture `000000`):
-
-| IR | get_action | model | vs before |
-|---|---|---|---|
-| f16 `_a64` (before) | 107.3 ms | 105.8 ms | |
-| f16 `_a64_opt` | **97.4 ms** | 95.9 ms | -9.2 % |
-| f16 `_a128_opt` | 97.6 ms | 96.0 ms | -9.0 % |
-| INT8 asym `_a64_int8asym` (before) | 89.7 ms | 88.2 ms | |
-| INT8 asym `_a64_opt_int8asym` | 79.0 ms | 77.5 ms | -11.9 % |
-| INT8 asym `_a128_opt_int8asym` | **78.3 ms** | 76.8 ms | -12.7 % |
-| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **71.8 ms** | 70.3 ms | -17.2 % vs 1/16 `_a64_int8` (86.7 ms) |
-| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **75.1 ms** | 73.6 ms | -16.3 % (-4.1 % vs `_a128_opt_int8asym`) |
-
-The two plugin-patch rows (2026-12-03, 2 × 50 calls, repeats 71.7 / 71.9 and 75.1 / 75.1 ms) run the same
-IRs on the OpenVINO source build `2abe4c9` with Chon-Ming's plugin patches. The optimized INT8 sym IR has
-not been benched on stock OpenVINO on the B70, so its row is compared with the 1/16 sym IR (2026-11-18,
-recorded observation). Sym is 3.3 ms faster than asym (B390 with the patches: 8.0 ms).
-
-`--hidden-alignment 128` brings nothing in f16 and about 1 % in INT8: 64 already avoided the slow INT8
-fallback, so Chon-Ming's K-pad gain was already in our baseline.
-
-**Open-loop parity**, 32 RoboCasa fixtures vs the cached torch fp32 reference, B70 f16 precision:
-
-| IR | max \|diff\| | mean \|diff\| | min cosine | Bar |
-|---|---|---|---|---|
-| f16 `_a64` (before, 1/16 IR) | 2.77e-2 | 2.0e-4 | 0.99987 | |
-| f16 `_a64_opt` | 2.97e-2 | 2.02e-4 | 0.99985 | f16: PASS |
-| f16 `_a128_opt` | 2.87e-2 | 2.04e-4 | 0.99986 | f16: PASS |
-| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 6.64e-2 | 9.2e-4 | 0.99919 | |
-| INT8 asym `_a64_opt_int8asym` | 9.95e-2 | 8.89e-4 | 0.99871 | `any:fp8`: PASS |
-| INT8 asym `_a128_opt_int8asym` | 8.34e-2 | 9.06e-4 | 0.99879 | `any:fp8`: PASS |
-
-f16 is unchanged. INT8 asym has the same mean error but a higher worst case than the earlier 1/16 IR, still
-inside upstream `any:fp8` (1.34e-1 / 1.09e-3 / 0.99698). The "before" rows predate the VL-row rescale, so
-part of the INT8 max difference may come from the rescale recipe rather than these changes.
-
-**Comparison with Chon-Ming's numbers.** His per-stage breakdown on the B390 iGPU (separate graphs, bf16
-and INT8, with and without his plugin patches) is not in the workspace README, which only reports the B580.
-Only the two B390 columns compare like for like; the B70 and B580 columns show the same stages on
-discrete GPUs.
-
-| Column | Device | Memory | What is timed | OpenVINO |
-|---|---|---|---|---|
-| Chon-Ming, B390 | Robinson: Panther Lake, Arc B390 iGPU (12 Xe3 cores) | shared, 9600 MT/s (about 154 GB/s if 128-bit) | `backbone` + `denoise` graphs, summed | source build `2abe4c9`; plugin patches in the last stage |
-| Ours, B390 | ASUS NUC: Core Ultra X7 358H, Arc B390 iGPU (12 Xe3 cores) | shared, 32 GB LPDDR5, 8533 MT/s, 8 × 16-bit channels (about 137 GB/s) | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
-| Ours, B70 | Arc Pro B70 dGPU | dedicated | one graph, `get_action` end to end | pip 2026.4.1; source build `2abe4c9` + plugin patches in the last stage |
-| Chon-Ming, B580 | `arl`: Arc B580 dGPU (workspace README) | dedicated, 12 GB | `backbone` only | source build `2abe4c9` |
-
-Percentages are against the stock row of the same column.
-
-| Precision | Stage | Chon-Ming, B390 | Ours, B390 | Ours, B70 | Chon-Ming, B580 |
-|---|---|---|---|---|---|
-| bf16 / f16 | stock | 262 + 96 = 358 ms | 395.1 ms (1/16 IR, 2026-11-18) | 107.3 ms | 121.9 ms |
-| | + export optimizations | 230 + 96 = 326 ms (-8.9 %) | **368.7 ms (-6.7 %)** | **97.4 ms (-9.2 %)** | 98.1 ms (-19.5 %) |
-| | + OV plugin patches | 215 + 96 = 311 ms (-13.1 %) | **346.1 ms (-12.4 %)** | not measured | not reported |
-| INT8 sym | stock | 203.9 + 53.5 = 257.4 ms | 279.0 ms (1/16 IR, 2026-11-18) | 86.7 ms (1/16 IR, 2026-11-18) | — |
-| | + export optimizations | 153.8 + 53.5 = 207.3 ms (-19.5 %) | **247.9 ms (-11.1 %)** | not measured | — |
-| | + OV plugin patches | 137 + 53.5 = 190.5 ms (-26.0 %) | **224.6 ms (-19.5 %)** | **71.8 ms (-17.2 %)** | — |
-| INT8 asym | stock | — | 283.0 ms | 89.7 ms | — |
-| | + export optimizations | — | **251.7 ms (-11.1 %)** | **78.3 ms (-12.7 %)** | — |
-| | + OV plugin patches | 197.8 ms | **232.6 ms (-17.8 %)** | **75.1 ms (-16.3 %)** | — |
-
-Chon-Ming's backbone alone: bf16 262 → 230 → 215 ms (-12.2 %, then -6.5 %), INT8 sym 203.9 → 153.8 → 137 ms
-(-24.6 %, then -10.9 %). Their `denoise` does not change with either stage.
-
-- The f16 gain matches theirs end to end (-9 %). Part of ours comes from the text attention, which never ran
-  fused before.
-- With the plugin patches, f16 on the B390 gains another -6.1 % (368.7 → 346.1 ms), against -4.6 % for
-  Chon-Ming (326 → 311 ms). Against stock: -12.4 % for us, -13.1 % for them.
-- Chon-Ming's INT8 export-optimization step includes K-pad; without it, the int8 GEMMs with K = 4304 and 10928
-  fall back to bf16/f16 (his `metadata.json`). Our stock IR already had `--hidden-alignment 64`, so that gain is
-  in our stock number, not in our export-optimization step.
-- Their plugin patches add on top. Patches 2 and 5 target Xe3 iGPUs; on the B70, patch 1
-  (ScatterElementsUpdate, 3.2 ms here) and the INT8 MVN/RMS DynamicQuantize fusion (3, 4) are the relevant ones.
-  Measured on the B70: INT8 asym 78.3 → 75.1 ms (-4.1 %), against -7.6 % on the B390. No B70 profile
-  with the patches yet.
-- INT8 sym failed the `any:fp8` parity bar on the 1/16 IR (1.50e-1 max), but in closed loop the optimized
-  INT8 sym IR with the plugin patches scores 72.8 % on the full RoboCasa protocol, 1 point above INT8 asym
-  (see [INT8 sym, full protocol](#result-int8-sym-full-protocol-24-tasks--50-episodes)).
-
-**Arc B390 (iGPU of the Core Ultra X7 358H NUC, 30 GB shared RAM).** Stock OpenVINO 2026.4.1, f16
-inference precision (device default), fixture `000000`. The INT8 asym "before" IR is the 1/16 one
-that gave 290.7 ms on 2026-11-18; it was re-measured on an idle machine (1 × 30 calls). The f16 and
-INT8 sym "before" rows are the 2026-11-18 numbers from the RoboCasa latency table (1/16 IRs, not
-re-measured). The optimized rows are 2 × 50 calls; f16 and INT8 sym were measured on 2026-12-02.
-
-| IR | get_action | model | GPU device time (`PERF_COUNT`) |
-|---|---|---|---|
-| f16 `_a64` (before, 1/16 IR, 2026-11-18) | 395.1 ms | 393.6 ms | — |
-| f16 `_a128_opt` | **368.7 ms (-6.7 %)** | 367.2 ms | — |
-| INT8 sym `_a64_int8` (before, 1/16 IR, 2026-11-18) | 279.0 ms | 277.5 ms | — |
-| INT8 sym `_a128_opt_int8sym` | **247.9 ms (-11.1 %)** | 246.4 ms | — |
-| INT8 asym `_a64_int8asym` (before, 1/16 IR) | 283.0 ms | 281.5 ms | 273.1 ms |
-| INT8 asym `_a128_opt_int8asym` | **251.7 ms (-11.1 %)** | 250.2 ms | 242.1 ms |
-| INT8 sym `_a128_opt_int8sym`, + OV plugin patches | **224.6 ms (-9.4 %)** | 223.1 ms | — |
-| INT8 asym `_a128_opt_int8asym`, + OV plugin patches | **232.6 ms (-7.6 %)** | 231.0 ms | — |
-| f16 `_a128_opt`, + OV plugin patches | **346.1 ms (-6.1 %)** | 344.7 ms | — |
-
-The last three rows (2026-12-03, 2 × 50 calls; f16 repeats 346.2 / 346.0 ms) run the same IRs on a source
-build of OpenVINO at `2abe4c9` with Chon-Ming's plugin patches, through `PYTHONPATH`/`LD_LIBRARY_PATH`
-pointing at the build tree; no re-export. Their percentages are against the optimized rows above. Against
-the stock IRs: f16 395.1 → 346.1 ms (-12.4 %), INT8 sym 279.0 → 224.6 ms (-19.5 %), INT8 asym 283.0 →
-232.6 ms (-17.8 %).
-
-- f16 gains less than INT8: -26.4 ms (-6.7 %) against about -31 ms (-11 %) for both INT8 IRs. On the
-  B70 it is -9 % vs -13 %. The f16 IRs on the B390 have not been profiled, so the breakdown is unknown.
-  The plugin patches add a similar step to all three: f16 -6.1 %, INT8 sym -9.4 %, INT8 asym -7.6 %.
-- The 2026-11-18 asym number (290.7 ms) was 3 % above the idle re-measurement (283.0 ms). If the f16
-  and sym "before" numbers are inflated the same way, their gains are overstated by up to 3 points.
-- INT8 sym is 3.8 ms faster than asym here, as on the B70 (about 3 ms). Its parity on the optimized IR
-  has not been checked; on the 1/16 IR it failed the `any:fp8` bar (1.50e-1 max).
-
-Device time per call by op type (`/tmp/ov_prof_types.py <export> <fixture>`, mean of 10 calls):
-
-| Op type | `_a64_int8asym` | `_a128_opt_int8asym` |
-|---|---|---|
-| FullyConnectedCompressed (INT8 GEMM) | 141.4 ms | 141.6 ms |
-| Transpose | 25.6 ms | 21.5 ms |
-| DynamicQuantize | 16.0 ms | 15.9 ms |
-| SDPA (fused, `ocl::sdpa::opt`) | 12.8 ms | 15.6 ms (now includes the text layers) |
-| Crop + Split | 14.5 ms | 1.1 ms |
-| MatMul + Softmax (unfused attention) | 11.0 ms | 0.4 ms |
-| ScatterElementsUpdate | 10.9 ms | 10.8 ms |
-| NonZero | 4.8 ms | — |
-| **Total device time** | **273.1 ms** | **242.1 ms** |
-
-- The gain (-11 %) is close to the B70's (-12.7 %), and it comes from the same ops.
-- Discard the first measurement of 342.5 ms. It was taken right after the export and quantize on the
-  same box, and three idle-machine runs since gave 251.7 to 251.8 ms. Bench the B390 on an idle machine:
-  it shares its 30 GB of RAM with the GPU, and swap was in use after the export.
-- The remaining gap to Chon-Ming's 197.8 ms (INT8 asym, all patches, Robinson with 9600 MT/s memory, bf16
-  graphs) lies in the ops their plugin patches target:
-  - ScatterElementsUpdate still runs the reference kernel (3 × 3.6 ms; patch 1).
-  - DynamicQuantize runs as 421 separate kernels (patches 3 and 4).
-  - The INT8 GEMMs take 141.6 ms (patch 5, worth about 8 % of the backbone on their box).
-- 20.5 ms of `permute_ref` Transposes remain, the largest (6.7 ms) in the motion block's
-  `stss_transformation`.
-- Every SDPA reports `ocl::sdpa::opt` in the profile. That is the name of the SDPA implementation, which
-  holds both the generic OpenCL kernels and the XMX micro kernel that patch 2 retunes, so the profile does
-  not show which of the two ran. A kernel trace or a debug build of OpenVINO is needed to tell.
-
-**Commands.**
-
-```bash
-cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
-.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA --observation fixtures/robocasa/000000 \
-    --hidden-alignment 128 --output exports/rldx11_robocasa_ov_a128_opt
-.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt \
-    --output exports/rldx11_robocasa_ov_a128_opt_int8asym --mode int8_asym
-.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt \
-    --output exports/rldx11_robocasa_ov_a128_opt_int8sym --mode int8_sym
-# Run once per IR (_a128_opt, _a128_opt_int8sym, _a128_opt_int8asym)
-.venv/bin/python $S bench --backend openvino --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym \
-    --ov-device GPU.0 --observation fixtures/robocasa/000000 --iters 50
-.venv/bin/python $S parity --export-dir exports/rldx11_robocasa_ov_a128_opt_int8asym --fixtures fixtures/robocasa \
-    --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz --ov-devices GPU.0 --atol 0.15
-```
-
-Logs, bench and parity reports are in `RLDX-1/results/ov_opt/`. The export took about 3 min on this machine.
-
-**Status.** Done: f16, INT8 sym and INT8 asym on the B390 (above). Done 2026-12-04: full-protocol closed
-loop of the INT8 sym IR with the plugin patches on the B70 (72.8 %). Not done yet: closed-loop RoboCasa on
-the optimized f16 and INT8 asym IRs, re-exports of GR-1 and LIBERO, a `PERF_COUNT` profile of the f16 and INT8 sym IRs on the B390,
-INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
-B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
-patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms) and f16 on the B390 (346.1 ms).
-
 ## RoboCasa success rate (OV on the B70)
 
 **Where upstream's Thor numbers come from.** In `docs/optimization.md`, the success-rate column is RoboCasa
@@ -730,22 +813,8 @@ serve an OV export.
 | `OV_PRECISION` | device default (f16 on GPU) | OV inference precision hint |
 | `MAX_PARALLEL` (4th argument) | 4 | Tasks in flight against the one server |
 
-**Setup on a fresh machine.** The script does not install anything. It checks the prerequisites
-first and stops with the missing step:
-
-1. **Repo, model venv, Intel GPU:** steps 1 to 3 of
-   [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine).
-   On a machine with CUDA, plain `uv sync --python 3.10` also works and installs flash-attn.
-2. **Simulator:** `INSTALL_FLASH_ATTN=0 bash run_scripts/eval/robocasa_kitchen/setup_robocasa.sh`.
-   It initializes the submodule, builds the venv with robosuite 1.5.1 and downloads about 5 GB of
-   kitchen assets.
-3. **Exports:** run `export` without `--observation`, then `quantize --mode int8_asym`; the commands
-   are in the script header. This needs only the CPU, about 30 GB of RAM and about 25 min, and it
-   downloads the checkpoint. No CUDA or recorded observations are needed: a blank observation gives
-   the same input layout as a recorded RoboCasa one (checked against the existing export). Recorded
-   fixtures are needed only for `parity`. Copying an existing export directory also works.
-
-Disk needed: about 40 GB (checkpoint 13 GB, f16 IR 12 GB, INT8 IR 5.7 GB, assets and venv about 10 GB).
+**Setup on a fresh machine:** see
+[RoboCasa closed loop on a fresh machine](#robocasa-closed-loop-on-a-fresh-machine).
 
 Partial runs are a prefix of the full run. Episode seeds are `(42 + lane) × 100000 + episode`, so
 `N_EPISODES=10` runs episodes 0 and 1 of every lane. Running the same `RUN_NAME` again with a larger
@@ -960,43 +1029,6 @@ Observations:
   (75.8 %), against 175/240 (72.9 %) then, with the same export, seeds and protocol. So the closed loop
   is not bit-reproducible across runs. Differences of a few points between runs are expected.
 
-## f16 overflow: upstream's fix
-
-RLWRLD confirmed the overflow is expected on every released RLDX-1.1 checkpoint and located it. It
-is not in the state and action tokens. The MSAT single-stream blocks run one sequence of 64 cognition
-tokens followed by the time, state and action tokens. The cognition tokens enter through
-`action_model.model.vl_proj_to_sa`, and a few of its output channels (channel 42 is the largest) have
-large weights. Only the cognition rows exceed the f16 range. The state and action rows stay below
-about 2k. Upstream's fp32 peaks on synthetic inputs: RoboCasa 58k to 66k, LIBERO about 84k, GR-1 up
-to 385k. Ours (73k to 111k) are in line.
-
-The output reads only the state and action rows, and the cognition rows reach them only through each
-block's pre-norm, a LayerNorm without affine parameters. So the cognition rows can live at a smaller
-scale. The export (`rldx_openvino.py export`, `--vl-row-scale`, default 1/64) now does:
-
-1. Multiply the weight and bias of `vl_proj_to_sa` by s = 1/64 (`MSAT.rescale_vl_rows`).
-2. In each of the 8 single-stream blocks, scale the residual update per row before the add:
-   `x = x + r * F(LN(x))`, with r = s for the 64 cognition rows and 1 for the rest
-   (`SingleStreamBlock(row_scale=...)`).
-
-The only change in exact arithmetic is the norm eps on the cognition rows (effectively eps / s²).
-Upstream's numbers: fp32 relative difference at most 1.6e-6; GR-1 peak 385k down to about 6k; f16 vs
-fp32 0.08 % to 0.11 % relative L2 (their bf16 path: 0.7 % to 1.0 %). Our synthetic check of the code
-(cognition rows pushed to 162k): fp32 relative difference 2e-7, the original gives non-finite f16
-outputs, the rescaled one 7e-4 relative L2. The state and action rows are untouched.
-
-Compared with the 1/16 rescale of the earlier IRs (see [Precision](#precision)): 1/16 would leave GR-1
-at about 24k. The new
-recipe also touches one layer's weights instead of every writer to the stream, and leaves the double
-blocks alone. The export prints the single-stream peaks split into cognition rows
-(`<msat.single.vl_rows>`) and state/action rows (`<msat.single.sa_rows>`), before and after the
-rescale, and warns if anything is still above the f16 limit.
-
-Upstream also asked that the backbone `LayerNorm` / `RMSNorm` variance stays in fp32: the residual
-stream peaks around 12k, which fits f16, but its square does not. The OV GPU plugin already does this.
-On the RoboCasa f16 IR every norm compiles to a fused `rms` (197) or `MVN` (156) kernel, and a
-stand-alone test at 12k magnitude stays finite with about 4e-4 relative L2 error.
-
 ## GR-1 Tabletop (`RLDX-1.1-FT-GR1`): validation plan
 
 Upstream asked for GR-1 tabletop success rates of the f16 and INT8 builds next to a bf16 run on the
@@ -1048,20 +1080,8 @@ reports **60.3 %** (24 tasks × 50 episodes; README, `run_scripts/eval/gr1_table
 | `RECORD_DIR` / `RECORD_EVERY` | off / 10 | Save observations as parity fixtures |
 | `MAX_PARALLEL` (4th argument) | 4 | Tasks in flight against the one server |
 
-**Setup on a fresh machine.** As for RoboCasa, the script installs nothing and stops with the
-missing step:
-
-1. **Repo, model venv, Intel GPU:** steps 1 to 3 of
-   [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine).
-2. **Simulator:** `INSTALL_FLASH_ATTN=0 bash run_scripts/eval/gr1_tabletop/setup_gr1.sh`. It checks out
-   the `robocasa-gr1-tabletop-tasks` submodule, applies the determinism and reset-settle patches, builds
-   the venv with robosuite 1.5.1 and downloads the tabletop assets. The patches edit the submodule, so
-   `git pull` does not bring them.
-3. **Checkpoint:** `.venv/bin/hf download RLWRLD/RLDX-1.1-FT-GR1`. The GR-1 README warns that
-   `max_num_embodiments` in `config.json` can disagree with the weights; check the first dimension of
-   `action_model.action_decoder.layer1.W` before exporting.
-4. **Exports:** `export` with the new rescale, then `quantize --mode int8_sym` and `--mode int8_asym`
-   (commands below and in the script header). CPU only, about 30 GB of RAM.
+**Setup on a fresh machine:** see
+[GR-1 closed loop on a fresh machine](#gr-1-closed-loop-on-a-fresh-machine).
 
 **Steps.**
 
@@ -1172,202 +1192,6 @@ Smoke runs (episode 0 of each lane, counted from the episode videos; no NaN, inf
 
 Five episodes per task say nothing about precision.
 
-### Result: OV f16, full protocol (24 tasks × 50 episodes)
-
-```bash
-N_EPISODES=50 bash $R rldx11_gr1_ov_f16 exports/rldx11_gr1_ov_a64 GPU.0
-```
-
-Export `exports/rldx11_gr1_ov_a64` (FP16 weights, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of this
-machine, f16 inference precision (device default), seed 42, 5 lanes × 10 episodes per task, 8 actions per
-call, 720 steps (90 calls), uniform timesteps, reset protocol on (5 s settle, seed manifest),
-`MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_f16/`.
-
-| | Value |
-|---|---|
-| **Success** | **57.4 % (689/1,200)** |
-| 95 % binomial interval | about ±2.8 points (54.6 % to 60.2 %) |
-| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-2.9 points) |
-| Policy calls | 67,937 (mean 56.6 per episode) |
-| Wall time | about 3 h 42 min (2026-11-25, 18:34 to 22:16) |
-| Seed-manifest substitutions | 130, as expected for a full run |
-| Server errors | none (no error, traceback, NaN or inf in `server.log` or any `eval.log`) |
-
-| Comparison | Gap | z | p (two-sided) |
-|---|---|---|---|
-| OV f16 vs upstream bf16 (60.3 %) | -2.9 points | 1.43 | 0.15 |
-
-OV f16 is in range, but at the low edge. Upstream's 60.3 % sits 0.1 point above the interval, so the
-strict "inside each other's interval" reading is borderline. That reading treats upstream's number as
-exact; it is itself a 1,200-episode sample, and the two-proportion test above finds no significant gap.
-Closed loop also moves by a few points between identical runs (RoboCasa INT8 asym: 3 points). f16
-open-loop parity is closer to fp32 than torch bf16 (mean 4.8e-4 vs 1.10e-3), so f16 precision is not the
-likely cause. The torch bf16 run on the same scenes settles it: 58.5 %, 1.1 points above f16
-([below](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes)). The checkpoint with the largest
-f16 overflow (385k) runs 1,200 episodes in f16 with no NaN, so the VL-row rescale holds in closed loop.
-
-By task group:
-
-| Group | Tasks | OV f16 |
-|---|---|---|
-| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 55.7 % (167/300) |
-| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.0 % (522/900) |
-
-Rearrangement by destination:
-
-| Destination | Tasks | OV f16 |
-|---|---|---|
-| Plate | 3 | 74.0 % (111/150) |
-| Pan | 2 | 65.0 % (65/100) |
-| Pot | 2 | 59.0 % (59/100) |
-| Cardboard box | 3 | 58.0 % (87/150) |
-| Basket | 2 | 57.0 % (57/100) |
-| Tiered basket | 2 | 55.0 % (55/100) |
-| Bowl | 2 | 50.0 % (50/100) |
-| Tiered shelf | 2 | 38.0 % (38/100) |
-
-Per task, sorted by OV f16 success. Mean policy calls over all episodes and over successful ones; the
-limit is 90 calls:
-
-| Task | OV f16 | Rate | Mean calls (all / success) |
-|---|---|---|---|
-| PosttrainPnPNovelFromPlateToPlateSplitA | 41/50 | 82 % | 36.3 / 24.5 |
-| PnPWineToCabinetClose | 38/50 | 76 % | 68.2 / 61.3 |
-| PnPCanToDrawerClose | 36/50 | 72 % | 52.3 / 37.6 |
-| PosttrainPnPNovelFromTrayToPlateSplitA | 36/50 | 72 % | 46.0 / 28.9 |
-| PnPBottleToCabinetClose | 34/50 | 68 % | 58.1 / 43.1 |
-| PosttrainPnPNovelFromPlacematToPlateSplitA | 34/50 | 68 % | 45.4 / 24.4 |
-| PosttrainPnPNovelFromCuttingboardToPanSplitA | 33/50 | 66 % | 49.1 / 28.0 |
-| PosttrainPnPNovelFromPlateToPanSplitA | 32/50 | 64 % | 50.3 / 28.0 |
-| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 31/50 | 62 % | 51.9 / 28.6 |
-| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 30/50 | 60 % | 51.0 / 25.0 |
-| PosttrainPnPNovelFromTrayToPotSplitA | 30/50 | 60 % | 52.1 / 26.9 |
-| PosttrainPnPNovelFromCuttingboardToPotSplitA | 29/50 | 58 % | 51.5 / 23.7 |
-| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 29/50 | 58 % | 52.3 / 24.9 |
-| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 28/50 | 56 % | 54.9 / 27.2 |
-| PosttrainPnPNovelFromPlacematToBowlSplitA | 28/50 | 56 % | 54.9 / 27.3 |
-| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 28/50 | 56 % | 56.3 / 29.9 |
-| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 27/50 | 54 % | 58.9 / 32.4 |
-| PosttrainPnPNovelFromPlacematToBasketSplitA | 26/50 | 52 % | 60.3 / 32.9 |
-| PnPCupToDrawerClose | 22/50 | 44 % | 62.4 / 27.3 |
-| PnPMilkToMicrowaveClose | 22/50 | 44 % | 68.6 / 41.4 |
-| PosttrainPnPNovelFromPlateToBowlSplitA | 22/50 | 44 % | 62.9 / 28.4 |
-| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 21/50 | 42 % | 65.1 / 30.7 |
-| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 70.2 / 31.8 |
-| PnPPotatoToMicrowaveClose | 15/50 | 30 % | 79.6 / 55.3 |
-
-Observations:
-- All 511 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
-  errored on the server.
-- The weak spots are tiered shelf destinations (38 %), the microwave tasks (milk 44 %, potato 30 %) and
-  `PnPCupToDrawerClose` (44 %). Plate destinations are the easiest (74 %).
-- Per lane (scene layout seed), success ranges from 125/240 (52.1 %, lane 1) to 146/240 (60.8 %, lanes 2
-  and 4).
-- Episode 0 of every lane uses the smoke-run scenes: 3/5 on `PnPCanToDrawerClose` and 1/5 on
-  `PnPCupToDrawerClose`, against 3/5 and 0/4 in the f16 smoke run. Same export and seeds, again not
-  bit-reproducible.
-- This run alone cannot say whether the weak tasks come from the checkpoint. That needs the INT8 asym and
-  torch bf16 runs on the same protocol (below).
-
-### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
-
-> Run on a second machine with a B70. Its outputs are on that machine, not in this checkout.
-
-```bash
-N_EPISODES=50 bash $R rldx11_gr1_ov_int8asym exports/rldx11_gr1_ov_a64_int8asym GPU.0
-```
-
-Export `exports/rldx11_gr1_ov_a64_int8asym` (`int8_asym`, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of a
-second machine, f16 inference precision (device default). Same protocol as the OV f16 run: seed 42, 5 lanes
-× 10 episodes per task, 8 actions per call, 720 steps (90 calls), uniform timesteps, reset protocol on (same
-seed-manifest hash), `MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/`.
-
-| | Value |
-|---|---|
-| **Success** | **58.75 % (705/1,200)** |
-| 95 % binomial interval | about ±2.8 points (56.0 % to 61.5 %) |
-| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-1.55 points) |
-| OV f16, same protocol (B70, this machine) | 57.4 % (+1.35 points) |
-| Policy calls | 66,931 (mean 55.8 per episode) |
-| Wall time | about 3 h 47 min (17:16 to 21:03) |
-| Seed-manifest substitutions | 130, as expected for a full run |
-| Server errors | none (no error or traceback in `server.log` or any `eval.log`) |
-
-| Comparison | Gap | z | p (two-sided) |
-|---|---|---|---|
-| OV INT8 asym vs upstream bf16 (60.3 %) | -1.55 points | 0.77 | 0.44 |
-| OV INT8 asym vs OV f16 (57.4 %) | +1.35 points | 0.66 | 0.51 |
-
-INT8 asym is 1.55 points below upstream's 60.3 % and 1.35 points above OV f16; neither gap is
-significant. INT8 runs the same f16 graph plus weight quantization, so scoring above f16 means weight
-quantization costs no measurable accuracy here. As with f16, the run had no NaN-driven failures: every
-episode either succeeded or ran to the step limit.
-
-By task group:
-
-| Group | Tasks | OV INT8 asym | OV f16 |
-|---|---|---|---|
-| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 60.0 % (180/300) | 55.7 % |
-| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.3 % (525/900) | 58.0 % |
-
-Rearrangement by destination:
-
-| Destination | Tasks | OV INT8 asym | OV f16 |
-|---|---|---|---|
-| Plate | 3 | 78.0 % (117/150) | 74.0 % |
-| Basket | 2 | 65.0 % (65/100) | 57.0 % |
-| Pot | 2 | 61.0 % (61/100) | 59.0 % |
-| Pan | 2 | 60.0 % (60/100) | 65.0 % |
-| Cardboard box | 3 | 58.7 % (88/150) | 58.0 % |
-| Bowl | 2 | 54.0 % (54/100) | 50.0 % |
-| Tiered basket | 2 | 44.0 % (44/100) | 55.0 % |
-| Tiered shelf | 2 | 36.0 % (36/100) | 38.0 % |
-
-Per task, sorted by OV INT8 asym success. Mean policy calls over all episodes and over successful ones; the
-limit is 90 calls:
-
-| Task | OV INT8 asym | Rate | Mean calls (all / success) | OV f16 |
-|---|---|---|---|---|
-| PosttrainPnPNovelFromPlateToPlateSplitA | 42/50 | 84 % | 36.4 / 26.2 | 41/50 |
-| PnPBottleToCabinetClose | 41/50 | 82 % | 52.3 / 44.0 | 34/50 |
-| PosttrainPnPNovelFromTrayToPlateSplitA | 40/50 | 80 % | 39.9 / 27.4 | 36/50 |
-| PnPCanToDrawerClose | 39/50 | 78 % | 49.1 / 37.6 | 36/50 |
-| PnPWineToCabinetClose | 39/50 | 78 % | 66.3 / 59.7 | 38/50 |
-| PosttrainPnPNovelFromPlacematToPlateSplitA | 35/50 | 70 % | 44.0 / 24.3 | 34/50 |
-| PosttrainPnPNovelFromPlacematToBasketSplitA | 33/50 | 66 % | 52.5 / 33.2 | 26/50 |
-| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 32/50 | 64 % | 51.9 / 30.5 | 31/50 |
-| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 32/50 | 64 % | 48.1 / 24.6 | 29/50 |
-| PosttrainPnPNovelFromTrayToPotSplitA | 31/50 | 62 % | 50.0 / 25.5 | 30/50 |
-| PosttrainPnPNovelFromCuttingboardToPanSplitA | 30/50 | 60 % | 51.5 / 25.8 | 33/50 |
-| PosttrainPnPNovelFromCuttingboardToPotSplitA | 30/50 | 60 % | 51.6 / 26.0 | 29/50 |
-| PosttrainPnPNovelFromPlateToPanSplitA | 30/50 | 60 % | 51.0 / 24.9 | 32/50 |
-| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 29/50 | 58 % | 56.1 / 31.6 | 28/50 |
-| PosttrainPnPNovelFromPlacematToBowlSplitA | 29/50 | 58 % | 51.9 / 24.4 | 28/50 |
-| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 27/50 | 54 % | 53.9 / 23.2 | 30/50 |
-| PosttrainPnPNovelFromPlateToBowlSplitA | 25/50 | 50 % | 58.6 / 27.2 | 22/50 |
-| PnPMilkToMicrowaveClose | 24/50 | 48 % | 66.8 / 41.7 | 22/50 |
-| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 23/50 | 46 % | 62.1 / 29.3 | 27/50 |
-| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 21/50 | 42 % | 65.4 / 31.5 | 28/50 |
-| PnPCupToDrawerClose | 19/50 | 38 % | 65.9 / 26.5 | 22/50 |
-| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 19/50 | 38 % | 67.0 / 29.5 | 21/50 |
-| PnPPotatoToMicrowaveClose | 18/50 | 36 % | 77.0 / 53.8 | 15/50 |
-| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 69.0 / 28.3 | 17/50 |
-
-Observations:
-- All 495 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
-  errored on the server.
-- The weak spots are the same as for OV f16: tiered destinations (shelf 36 %, basket 44 %), the microwave
-  tasks (milk 48 %, potato 36 %) and `PnPCupToDrawerClose` (38 %). Plate destinations are again the
-  easiest (78 %). So these weak spots come from the checkpoint, not from INT8.
-- Per task, INT8 asym is above f16 on 16 tasks, equal on 1 and below on 7, mostly by 1 to 3 episodes. The
-  largest gaps go both ways: `PnPBottleToCabinetClose` and `PlacematToBasket` +7, `TrayToTieredbasket` -7
-  (n=50 per task, ±about 14 points). The two runs were on different machines, so a small systematic
-  difference from the simulator host cannot be ruled out; the pooled gap is not significant.
-- Per lane (scene layout seed), success ranges from 127/240 (52.9 %, lane 1) to 151/240 (62.9 %,
-  lane 2). Lane 1 is also the hardest for OV f16 (52.1 %).
-- Episode 0 of every lane uses the smoke-run scenes. The smoke runs are in the table above (f16 3/5 and
-  0/4, INT8 asym 5/5 and 1/5). Five episodes say nothing about precision.
-
 ### Result: torch bf16 `compile`, full protocol (24 tasks × 50 episodes)
 
 ```bash
@@ -1471,6 +1295,202 @@ Observations:
   hardest (52.9 %; f16 52.1 %, INT8 52.9 %), so the lane difficulty comes from the scenes.
 - Episode 0 of every lane uses the smoke-run scenes: 4/5 on `PnPCanToDrawerClose` and 1/5 on
   `PnPCupToDrawerClose` (torch smoke run: 1/5 on `PnPCupToDrawerClose`).
+
+### Result: OV f16, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_EPISODES=50 bash $R rldx11_gr1_ov_f16 exports/rldx11_gr1_ov_a64 GPU.0
+```
+
+Export `exports/rldx11_gr1_ov_a64` (FP16 weights, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of this
+machine, f16 inference precision (device default), seed 42, 5 lanes × 10 episodes per task, 8 actions per
+call, 720 steps (90 calls), uniform timesteps, reset protocol on (5 s settle, seed manifest),
+`MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_f16/`.
+
+| | Value |
+|---|---|
+| **Success** | **57.4 % (689/1,200)** |
+| 95 % binomial interval | about ±2.8 points (54.6 % to 60.2 %) |
+| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-2.9 points) |
+| Policy calls | 67,937 (mean 56.6 per episode) |
+| Wall time | about 3 h 42 min (2026-11-25, 18:34 to 22:16) |
+| Seed-manifest substitutions | 130, as expected for a full run |
+| Server errors | none (no error, traceback, NaN or inf in `server.log` or any `eval.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| OV f16 vs upstream bf16 (60.3 %) | -2.9 points | 1.43 | 0.15 |
+
+OV f16 is in range, but at the low edge. Upstream's 60.3 % sits 0.1 point above the interval, so the
+strict "inside each other's interval" reading is borderline. That reading treats upstream's number as
+exact; it is itself a 1,200-episode sample, and the two-proportion test above finds no significant gap.
+Closed loop also moves by a few points between identical runs (RoboCasa INT8 asym: 3 points). f16
+open-loop parity is closer to fp32 than torch bf16 (mean 4.8e-4 vs 1.10e-3), so f16 precision is not the
+likely cause. The torch bf16 run on the same scenes settles it: 58.5 %, 1.1 points above f16
+([above](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes)). The checkpoint with the largest
+f16 overflow (385k) runs 1,200 episodes in f16 with no NaN, so the VL-row rescale holds in closed loop.
+
+By task group:
+
+| Group | Tasks | OV f16 |
+|---|---|---|
+| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 55.7 % (167/300) |
+| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.0 % (522/900) |
+
+Rearrangement by destination:
+
+| Destination | Tasks | OV f16 |
+|---|---|---|
+| Plate | 3 | 74.0 % (111/150) |
+| Pan | 2 | 65.0 % (65/100) |
+| Pot | 2 | 59.0 % (59/100) |
+| Cardboard box | 3 | 58.0 % (87/150) |
+| Basket | 2 | 57.0 % (57/100) |
+| Tiered basket | 2 | 55.0 % (55/100) |
+| Bowl | 2 | 50.0 % (50/100) |
+| Tiered shelf | 2 | 38.0 % (38/100) |
+
+Per task, sorted by OV f16 success. Mean policy calls over all episodes and over successful ones; the
+limit is 90 calls:
+
+| Task | OV f16 | Rate | Mean calls (all / success) |
+|---|---|---|---|
+| PosttrainPnPNovelFromPlateToPlateSplitA | 41/50 | 82 % | 36.3 / 24.5 |
+| PnPWineToCabinetClose | 38/50 | 76 % | 68.2 / 61.3 |
+| PnPCanToDrawerClose | 36/50 | 72 % | 52.3 / 37.6 |
+| PosttrainPnPNovelFromTrayToPlateSplitA | 36/50 | 72 % | 46.0 / 28.9 |
+| PnPBottleToCabinetClose | 34/50 | 68 % | 58.1 / 43.1 |
+| PosttrainPnPNovelFromPlacematToPlateSplitA | 34/50 | 68 % | 45.4 / 24.4 |
+| PosttrainPnPNovelFromCuttingboardToPanSplitA | 33/50 | 66 % | 49.1 / 28.0 |
+| PosttrainPnPNovelFromPlateToPanSplitA | 32/50 | 64 % | 50.3 / 28.0 |
+| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 31/50 | 62 % | 51.9 / 28.6 |
+| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 30/50 | 60 % | 51.0 / 25.0 |
+| PosttrainPnPNovelFromTrayToPotSplitA | 30/50 | 60 % | 52.1 / 26.9 |
+| PosttrainPnPNovelFromCuttingboardToPotSplitA | 29/50 | 58 % | 51.5 / 23.7 |
+| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 29/50 | 58 % | 52.3 / 24.9 |
+| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 28/50 | 56 % | 54.9 / 27.2 |
+| PosttrainPnPNovelFromPlacematToBowlSplitA | 28/50 | 56 % | 54.9 / 27.3 |
+| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 28/50 | 56 % | 56.3 / 29.9 |
+| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 27/50 | 54 % | 58.9 / 32.4 |
+| PosttrainPnPNovelFromPlacematToBasketSplitA | 26/50 | 52 % | 60.3 / 32.9 |
+| PnPCupToDrawerClose | 22/50 | 44 % | 62.4 / 27.3 |
+| PnPMilkToMicrowaveClose | 22/50 | 44 % | 68.6 / 41.4 |
+| PosttrainPnPNovelFromPlateToBowlSplitA | 22/50 | 44 % | 62.9 / 28.4 |
+| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 21/50 | 42 % | 65.1 / 30.7 |
+| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 70.2 / 31.8 |
+| PnPPotatoToMicrowaveClose | 15/50 | 30 % | 79.6 / 55.3 |
+
+Observations:
+- All 511 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
+  errored on the server.
+- The weak spots are tiered shelf destinations (38 %), the microwave tasks (milk 44 %, potato 30 %) and
+  `PnPCupToDrawerClose` (44 %). Plate destinations are the easiest (74 %).
+- Per lane (scene layout seed), success ranges from 125/240 (52.1 %, lane 1) to 146/240 (60.8 %, lanes 2
+  and 4).
+- Episode 0 of every lane uses the smoke-run scenes: 3/5 on `PnPCanToDrawerClose` and 1/5 on
+  `PnPCupToDrawerClose`, against 3/5 and 0/4 in the f16 smoke run. Same export and seeds, again not
+  bit-reproducible.
+- This run alone cannot say whether the weak tasks come from the checkpoint. That needs the torch bf16
+  run (above) and the INT8 asym run (below) on the same protocol.
+
+### Result: INT8 asym, full protocol (24 tasks × 50 episodes)
+
+> Run on a second machine with a B70. Its outputs are on that machine, not in this checkout.
+
+```bash
+N_EPISODES=50 bash $R rldx11_gr1_ov_int8asym exports/rldx11_gr1_ov_a64_int8asym GPU.0
+```
+
+Export `exports/rldx11_gr1_ov_a64_int8asym` (`int8_asym`, `vl_row_scale` 1/64) on the B70 (`GPU.0`) of a
+second machine, f16 inference precision (device default). Same protocol as the OV f16 run: seed 42, 5 lanes
+× 10 episodes per task, 8 actions per call, 720 steps (90 calls), uniform timesteps, reset protocol on (same
+seed-manifest hash), `MAX_PARALLEL=4`. Outputs are in `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/`.
+
+| | Value |
+|---|---|
+| **Success** | **58.75 % (705/1,200)** |
+| 95 % binomial interval | about ±2.8 points (56.0 % to 61.5 %) |
+| Upstream, same checkpoint (torch bf16 `compile`, 1,200 episodes) | 60.3 % (-1.55 points) |
+| OV f16, same protocol (B70, this machine) | 57.4 % (+1.35 points) |
+| Policy calls | 66,931 (mean 55.8 per episode) |
+| Wall time | about 3 h 47 min (17:16 to 21:03) |
+| Seed-manifest substitutions | 130, as expected for a full run |
+| Server errors | none (no error or traceback in `server.log` or any `eval.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| OV INT8 asym vs upstream bf16 (60.3 %) | -1.55 points | 0.77 | 0.44 |
+| OV INT8 asym vs OV f16 (57.4 %) | +1.35 points | 0.66 | 0.51 |
+
+INT8 asym is 1.55 points below upstream's 60.3 % and 1.35 points above OV f16; neither gap is
+significant. INT8 runs the same f16 graph plus weight quantization, so scoring above f16 means weight
+quantization costs no measurable accuracy here. As with f16, the run had no NaN-driven failures: every
+episode either succeeded or ran to the step limit.
+
+By task group:
+
+| Group | Tasks | OV INT8 asym | OV f16 |
+|---|---|---|---|
+| Articulated (put in drawer/cabinet/microwave, then close) | 6 | 60.0 % (180/300) | 55.7 % |
+| Rearrangement (`PosttrainPnPNovel*`) | 18 | 58.3 % (525/900) | 58.0 % |
+
+Rearrangement by destination:
+
+| Destination | Tasks | OV INT8 asym | OV f16 |
+|---|---|---|---|
+| Plate | 3 | 78.0 % (117/150) | 74.0 % |
+| Basket | 2 | 65.0 % (65/100) | 57.0 % |
+| Pot | 2 | 61.0 % (61/100) | 59.0 % |
+| Pan | 2 | 60.0 % (60/100) | 65.0 % |
+| Cardboard box | 3 | 58.7 % (88/150) | 58.0 % |
+| Bowl | 2 | 54.0 % (54/100) | 50.0 % |
+| Tiered basket | 2 | 44.0 % (44/100) | 55.0 % |
+| Tiered shelf | 2 | 36.0 % (36/100) | 38.0 % |
+
+Per task, sorted by OV INT8 asym success. Mean policy calls over all episodes and over successful ones; the
+limit is 90 calls:
+
+| Task | OV INT8 asym | Rate | Mean calls (all / success) | OV f16 |
+|---|---|---|---|---|
+| PosttrainPnPNovelFromPlateToPlateSplitA | 42/50 | 84 % | 36.4 / 26.2 | 41/50 |
+| PnPBottleToCabinetClose | 41/50 | 82 % | 52.3 / 44.0 | 34/50 |
+| PosttrainPnPNovelFromTrayToPlateSplitA | 40/50 | 80 % | 39.9 / 27.4 | 36/50 |
+| PnPCanToDrawerClose | 39/50 | 78 % | 49.1 / 37.6 | 36/50 |
+| PnPWineToCabinetClose | 39/50 | 78 % | 66.3 / 59.7 | 38/50 |
+| PosttrainPnPNovelFromPlacematToPlateSplitA | 35/50 | 70 % | 44.0 / 24.3 | 34/50 |
+| PosttrainPnPNovelFromPlacematToBasketSplitA | 33/50 | 66 % | 52.5 / 33.2 | 26/50 |
+| PosttrainPnPNovelFromCuttingboardToBasketSplitA | 32/50 | 64 % | 51.9 / 30.5 | 31/50 |
+| PosttrainPnPNovelFromTrayToCardboardboxSplitA | 32/50 | 64 % | 48.1 / 24.6 | 29/50 |
+| PosttrainPnPNovelFromTrayToPotSplitA | 31/50 | 62 % | 50.0 / 25.5 | 30/50 |
+| PosttrainPnPNovelFromCuttingboardToPanSplitA | 30/50 | 60 % | 51.5 / 25.8 | 33/50 |
+| PosttrainPnPNovelFromCuttingboardToPotSplitA | 30/50 | 60 % | 51.6 / 26.0 | 29/50 |
+| PosttrainPnPNovelFromPlateToPanSplitA | 30/50 | 60 % | 51.0 / 24.9 | 32/50 |
+| PosttrainPnPNovelFromCuttingboardToCardboardboxSplitA | 29/50 | 58 % | 56.1 / 31.6 | 28/50 |
+| PosttrainPnPNovelFromPlacematToBowlSplitA | 29/50 | 58 % | 51.9 / 24.4 | 28/50 |
+| PosttrainPnPNovelFromPlateToCardboardboxSplitA | 27/50 | 54 % | 53.9 / 23.2 | 30/50 |
+| PosttrainPnPNovelFromPlateToBowlSplitA | 25/50 | 50 % | 58.6 / 27.2 | 22/50 |
+| PnPMilkToMicrowaveClose | 24/50 | 48 % | 66.8 / 41.7 | 22/50 |
+| PosttrainPnPNovelFromCuttingboardToTieredbasketSplitA | 23/50 | 46 % | 62.1 / 29.3 | 27/50 |
+| PosttrainPnPNovelFromTrayToTieredbasketSplitA | 21/50 | 42 % | 65.4 / 31.5 | 28/50 |
+| PnPCupToDrawerClose | 19/50 | 38 % | 65.9 / 26.5 | 22/50 |
+| PosttrainPnPNovelFromTrayToTieredshelfSplitA | 19/50 | 38 % | 67.0 / 29.5 | 21/50 |
+| PnPPotatoToMicrowaveClose | 18/50 | 36 % | 77.0 / 53.8 | 15/50 |
+| PosttrainPnPNovelFromPlacematToTieredshelfSplitA | 17/50 | 34 % | 69.0 / 28.3 | 17/50 |
+
+Observations:
+- All 495 failures ran to the step limit (90 calls). No episode ended early, and nothing crashed or
+  errored on the server.
+- The weak spots are the same as for OV f16: tiered destinations (shelf 36 %, basket 44 %), the microwave
+  tasks (milk 48 %, potato 36 %) and `PnPCupToDrawerClose` (38 %). Plate destinations are again the
+  easiest (78 %). So these weak spots come from the checkpoint, not from INT8.
+- Per task, INT8 asym is above f16 on 16 tasks, equal on 1 and below on 7, mostly by 1 to 3 episodes. The
+  largest gaps go both ways: `PnPBottleToCabinetClose` and `PlacematToBasket` +7, `TrayToTieredbasket` -7
+  (n=50 per task, ±about 14 points). The two runs were on different machines, so a small systematic
+  difference from the simulator host cannot be ruled out; the pooled gap is not significant.
+- Per lane (scene layout seed), success ranges from 127/240 (52.9 %, lane 1) to 151/240 (62.9 %,
+  lane 2). Lane 1 is also the hardest for OV f16 (52.1 %).
+- Episode 0 of every lane uses the smoke-run scenes. The smoke runs are in the table above (f16 3/5 and
+  0/4, INT8 asym 5/5 and 1/5). Five episodes say nothing about precision.
 
 ## Artifacts
 
