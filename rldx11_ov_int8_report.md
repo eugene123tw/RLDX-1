@@ -253,6 +253,26 @@ DynamicQuantize fusion, oneDNN) live in the OpenVINO source build `2abe4c9`, not
 run on that build give a further -4 % (B70) to -8 % (B390) for INT8 asym. His IR rewrites were not ported:
 they match node names, width 1152 and bf16 constants, so they do not apply to our f16 IR.
 
+**Upstream OpenVINO PRs** (status 2026-12-08). These PRs put the group 4 changes and the plugin patches into
+OpenVINO itself, so that stock OpenVINO handles the unpatched RLDX-1 graph. None is merged yet.
+
+| Our change | OpenVINO PR | What the PR does | Does it replace ours? |
+|---|---|---|---|
+| `masked_scatter_rows` (group 4) | [#40616](https://github.com/openvinotoolkit/openvino/pull/40616) [PyTorch FE] | Converts a row-mask `masked_scatter` to static `CumSum` + `Gather`, no `NonZero` | Yes, at conversion time. Check that its `CumSum` runs in int32/int64: on bool, OV keeps 8 bits and wraps at 256 rows. |
+| Batched vision attention (group 4) | [#40844](https://github.com/openvinotoolkit/openvino/pull/40844) [Transformations] `SplitSDPAConcatFusion` | Merges `Split(Q,K,V) → N × SDPA → Concat` into one SDPA with the chunks as the batch; skips unequal splits and dynamic shapes | Yes for equal-size images (RoboCasa: 12 × 256 tokens). The merged SDPA must stay 4D with a non-boolean mask, or the GPU decomposes it. |
+| `split_qkv()` (group 4) | [#40799](https://github.com/openvinotoolkit/openvino/pull/40799) [GPU] split an FC whose output is unbound | Splits `FC → Reshape → [Transpose] → P × Gather` into P FCs, removing the wide output and the Gathers | INT8 IRs only: the weight must be a byte-wide constant, so the f16 IR still needs `split_qkv()`. The vision qkv passes the geometry and traffic gates (P = 3, part 1152, about 42 MB saved vs 14 MB added). |
+| Text attention: boolean mask → additive (group 4) | [#40605](https://github.com/openvinotoolkit/openvino/pull/40605) [GPU] keep SDPA fused when the mask is boolean | Rewrites a boolean mask to `Select(mask, 0, -inf)` before `CommonOptimizations`, so SDPA stays fused | The mask half only. Our trace with `enable_gqa=True` is 5D, which stays unfused even with a float mask, so the `repeat_interleave` KV expansion is still needed. PR: 226.4 → 216.5 ms on a graph with 45 SDPAs, 18 with boolean masks (the RLDX backbone: 27 vision + 18 text). |
+| `--hidden-alignment` (group 4) | [#40660](https://github.com/openvinotoolkit/openvino/pull/40660) [GPU] K-aligned dynamic-quantization group size | An unset group size becomes the largest of 128 / 64 / 32 that divides K (static shapes, N ≥ 3M), instead of always 128 | Partly. K = 10,922 and 4,304 have no 32-aligned divisor, so padding is still needed. But a 64-padded K (10,944) then stays on 8-bit activations, which likely explains the ~1 % INT8 gap between `_a64_opt` and `_a128_opt`; 128 would no longer be needed. |
+| Plugin patch 1: ScatterElementsUpdate | [#40578](https://github.com/openvinotoolkit/openvino/pull/40578) [GPU] atomic-free row-reduce kernel | Destination-driven reduction kernel when the indices are a Broadcast/Tile of one index per row | Yes if our 3 nodes pass its gate (fp16, static, axis 0). PR: 1.76 → 0.07 ms per node, 3 nodes per call, whole model 109.0 → 99.7 ms. Ours: 3.2 ms on the B70, 3 × 3.6 ms on the B390. |
+| Plugin patch 2: Xe3 SDPA tiles | [#40538](https://github.com/openvinotoolkit/openvino/pull/40538) [GPU] smaller SDPA micro-kernel tiles for iGPUs | Smaller prefill tiles for head sizes 65 to 128 | Closed 2026-12-08: `sdpa_micro` was replaced by `sdpa_ocl` ([#38441](https://github.com/openvinotoolkit/openvino/pull/38441)). Re-measure the B390 on a build with #38441 before porting the tiles again. |
+| Plugin patches 3, 4: DynamicQuantize fusion into MVN / RMS | [#40592](https://github.com/openvinotoolkit/openvino/pull/40592) [GPU] | The norm kernel writes the int8 activations and scales itself, so the separate `dynamic_quantize` node goes away (symmetric int8, group ≥ 32) | Yes for the INT8 IRs. PR: about -3.5 % on RLDX-1.1 RoboCasa. Targets the 421 DynamicQuantize kernels (15.9 ms) in the B390 profile. Review is open on f16 rounding vs the unfused path. |
+| — (not in Chon-Ming's patch set) | [#40854](https://github.com/openvinotoolkit/openvino/pull/40854) [GPU] DynamicQuantize fusion into SwiGLU | Same fusion, for `swiglu_gpu_opt` | Applies where the plugin forms a SwiGLU op ahead of an INT8 FC (MLP down projections). Not measured yet. |
+| Plugin patch 5 (INT8 GEMM, oneDNN) | none yet | | |
+
+Even with all of these merged, RLDX-1 keeps groups 1 to 3: the conversion fixes, the VL-row rescale and the
+first-step untie (physical-ai-studio#1428). It also keeps `--hidden-alignment` (at least 32), the KV expansion
+for the text GQA and, for the f16 IR, `split_qkv()`.
+
 ### f16 overflow: upstream's fix
 
 RLWRLD confirmed the overflow is expected on every released RLDX-1.1 checkpoint and located it. It
