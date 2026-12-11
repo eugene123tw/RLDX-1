@@ -1,7 +1,8 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, last updated 2026-12-09 (export optimizations, OV plugin patches, GR-1 full runs,
-RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update).
+Date: 2026-11-18, last updated 2026-12-11 (export optimizations, OV plugin patches, GR-1 full runs,
+RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update, B390 latency
+on his new `c9a0929` build).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -40,7 +41,8 @@ results use IRs from before the optimizations.
 
 Chon-Ming's 2026-12-09 update moves his IR rewrites into a 9-patch OpenVINO series on a new base (`c9a0929`):
 B390 INT8 sym 130.6 ms backbone + 51.4 ms denoise, 71.4 % on the full RoboCasa protocol. Our IRs run on it
-without a re-export; see [Chon-Ming's workspace update](#chon-mings-workspace-update-2026-12-09).
+without a re-export. On our B390 it brings INT8 sym to **214.1 ms** (from 224.6 ms on the old patches) and
+INT8 asym to **219.9 ms** (from 232.6 ms); see [Chon-Ming's workspace update](#chon-mings-workspace-update-2026-12-09).
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -614,6 +616,23 @@ harness including the host planner.
 Compared with ours: our B390 INT8 sym with the old patches takes 224.6 ms per `get_action`, his whole step
 198.7 ms on his pre-rebase build. Our NUC's memory runs at 8533 MT/s against his 9600 MT/s:
 224.6 × 8533 / 9600 ≈ 199.6 ms. For graphs at the memory roof, the memory speed alone accounts for the gap.
+
+**Measured on our B390 (2026-12-11).** OpenVINO `2027.0.0-24246-c9a09296d2a` (wheel built from `c9a0929` +
+the 9 patches, installed in the RLDX-1 venv), same `_a128_opt` INT8 IRs as before, no re-export (on the NUC
+they are named `exports/rldx11_robocasa_ov_opt_a128_int8{sym,asym}`). `bench`, fixture `000000`, f16
+inference precision (device default), 2 × 50 calls after 10 warm-up.
+
+| IR | get_action | model | repeats | vs old patches (`2abe4c9`) | vs stock, optimized IR | vs stock, 1/16 IR |
+|---|---|---|---|---|---|---|
+| INT8 sym `_a128_opt_int8sym` | **214.1 ms** | 212.6 ms | 214.2 / 214.0 | 224.6 → 214.1 (-4.7 %) | 247.9 → 214.1 (-13.6 %) | 279.0 → 214.1 (-23.3 %) |
+| INT8 asym `_a128_opt_int8asym` | **219.9 ms** | 218.3 ms | 220.0 / 219.8 | 232.6 → 219.9 (-5.5 %) | 251.7 → 219.9 (-12.6 %) | 283.0 → 219.9 (-22.3 %) |
+
+- The new series gains another 10.5 ms (sym) and 12.7 ms (asym) on top of the old patches. Sym stays
+  faster than asym, by 5.8 ms (8.0 ms with the old patches).
+- Scaled to his memory speed, 214.1 × 8533 / 9600 ≈ 190.3 ms, against his derived whole step of about
+  187 ms on the same build. The memory speed still accounts for nearly all of the gap.
+- The f16 IR and the B70 have not been benched on this build yet, and INT8 parity is still open: the
+  SwiGLU DynamicQuantize fusion (0007) changes INT8 numerics.
 
 **What it means for `dev-1.1`.** No change to RLDX-1 is needed. `dev-1.1` already does Fix 1/2/4 and the
 K-pad in torch (`split_qkv()`, additive mask with `repeat_interleave` KV, `--hidden-alignment`), so the
@@ -1678,8 +1697,10 @@ Latency:
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
 - [x] Try Chon-Ming's plugin patches on the B70 (source build `2abe4c9`): INT8 asym 78.3 → 75.1 ms
       (-4.1 %), INT8 sym 71.8 ms.
-- [ ] Build Chon-Ming's 2026-12-09 series (OpenVINO `c9a0929` + 9 patches); `bench` the `_a128_opt*` IRs on
-      the B70 and B390, INT8 sym parity, then full-protocol RoboCasa as `rldx11_ov_a128_opt_int8sym_c9a0`.
+- [x] Build Chon-Ming's 2026-12-09 series (OpenVINO `c9a0929` + 9 patches) and bench the INT8 IRs on the
+      B390: sym 224.6 → 214.1 ms, asym 232.6 → 219.9 ms.
+- [ ] On the `c9a0929` build: bench f16 on the B390 and all `_a128_opt*` IRs on the B70, INT8 sym parity,
+      then full-protocol RoboCasa as `rldx11_ov_a128_opt_int8sym_c9a0`.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
 - [x] Optimized f16 IR on the B390 with the plugin patches: 368.7 → 346.1 ms (-6.1 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
