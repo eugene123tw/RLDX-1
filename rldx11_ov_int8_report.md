@@ -1,7 +1,7 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, last updated 2026-12-04 (export optimizations, OV plugin patches, GR-1 full runs,
-RoboCasa INT8 sym closed loop on the optimized IR).
+Date: 2026-11-18, last updated 2026-12-09 (export optimizations, OV plugin patches, GR-1 full runs,
+RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -37,6 +37,10 @@ The fastest of these, INT8 sym on the optimized IR with the plugin patches, scor
 RoboCasa protocol (1,200 episodes), against 71.8 % for the unoptimized INT8 asym IR and upstream's 73.1 %
 `compile`: neither the optimizations, the patches nor sym weights cost accuracy. All other closed-loop
 results use IRs from before the optimizations.
+
+Chon-Ming's 2026-12-09 update moves his IR rewrites into a 9-patch OpenVINO series on a new base (`c9a0929`):
+B390 INT8 sym 130.6 ms backbone + 51.4 ms denoise, 71.4 % on the full RoboCasa protocol. Our IRs run on it
+without a re-export; see [Chon-Ming's workspace update](#chon-mings-workspace-update-2026-12-09).
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -200,9 +204,10 @@ not in RLDX-1.
 eval scripts, and the rest are reports and `.gitattributes`. The model changes are all exact in fp32 (or
 exact up to the VL-row norm eps). Unless a row says "export only", the change is also live in eager torch
 and gives the same results there. Every export-only change is applied by `rldx_openvino.py export` and
-recorded in `rldx_openvino.json`.
+recorded in `rldx_openvino.json`. The changes fall into four groups, referred to by number in the rest of
+the report.
 
-**1. Export entry point (new code).**
+**Group 1: export entry point (new code).**
 
 | Change | Where | What it does |
 |---|---|---|
@@ -211,7 +216,7 @@ recorded in `rldx_openvino.json`.
 | `rldx_openvino.py` | `run_scripts/export/` (new) | `export` (fp32 CPU trace → IR with FP16 weights, static shapes, named inputs/outputs), `quantize` (NNCF data-free weight compression: `int8_sym`, `int8_asym`, `int4_*`, `--ignore`), `parity`, `bench`, `serve` (upstream policy server on torch or an IR; `--record-dir` records fixtures), `--ov-config KEY=VALUE`. |
 | Closed-loop runners | `run_scripts/export/eval_{libero,robocasa,gr1}_openvino.sh` (new) | Upstream eval protocols against the OV server, upstream launchers untouched. |
 
-**2. Changes needed to convert at all** (commit `e26ee29`). Without them `ov.convert_model` fails, or the
+**Group 2: changes needed to convert at all** (commit `e26ee29`). Without them `ov.convert_model` fails, or the
 graph does not compile on the GPU.
 
 | Change | Where | Why |
@@ -224,7 +229,7 @@ graph does not compile on the GPU.
 | Skip `create_causal_mask` when `text_attention` is planned | `modeling_qwen3_vl.py` | That mask is never used on the planned path, and its transformers vmap code does not trace. |
 | Empty tensors are not graph inputs | `export.py` (`_is_input`) | Constant folding crashes on empty inputs. |
 
-**3. f16 correctness on the GPU.**
+**Group 3: f16 correctness on the GPU.**
 
 | Change | Where | Why |
 |---|---|---|
@@ -232,7 +237,7 @@ graph does not compile on the GPU.
 | First denoising step gets its own copy of every double block's `vl_mlp.w3` (`untie_first_denoising_step`). Export only. | `export.py` | Works around an OV GPU f16 bug on weights shared by the unrolled denoising steps (physical-ai-studio#1428). Identical constants are stored once, so the IR does not grow. |
 | Both are on by default (`--no-f16-safe` turns them off). The export checks fp32 exactness against `--rescale-tol` and prints the activation peaks before and after. | `rldx_openvino.py` | |
 
-**4. Latency** (commit `90069e3`, 2026-12-01, ported from Chon-Ming's workspace; see
+**Group 4: latency** (commit `90069e3`, 2026-12-01, ported from Chon-Ming's workspace; see
 [RoboCasa export optimizations from Chon-Ming](#robocasa-export-optimizations-from-chon-ming-2026-12-01)).
 
 | Change | Where | Effect on the IR / GPU |
@@ -546,6 +551,122 @@ the optimized f16 and INT8 asym IRs, re-exports of GR-1 and LIBERO, a `PERF_COUN
 INT8 sym parity on the optimized IR, a `PERF_COUNT` profile with the plugin patches on the B390 and the
 B70, and the optimized INT8 sym IR on stock OpenVINO on the B70. Done 2026-12-03: Chon-Ming's plugin
 patches on the B70 (INT8 sym 71.8 ms, INT8 asym 75.1 ms) and f16 on the B390 (346.1 ms).
+
+### Chon-Ming's workspace update (2026-12-09)
+
+`RLWRLD-RLDX-1.1-ROBOCASA-main-dec-9` compared with the 2026-11-30 snapshot `RLWRLD-RLDX-1.1-ROBOCASA-main`
+(plain folders without git history, compared with `diff -r`). Unchanged: the model pin (`v1.1.0`), export
+patches 1 (static `index_copy`) and 3 (batched vision SDPA), `rldx_ov.py`, `quantize_pad.py` and `asym2sym.py`.
+
+**1. The IR rewrites moved into the OpenVINO GPU plugin.** `export_optimized.py` no longer applies Fix 1/2
+(qkv unbind split), Fix 4 (boolean SDPA mask to additive) or the K-pad to 128. `pad_ir.py`, `verify_pad.py`
+and the `--fixes` / `--kpad` flags are gone. The optimized IR is now the torch export with patches 1 + 3 only,
+and the INT8 IRs are quantized from it without padding.
+
+**2. The plugin patch series grew from 5 to 9 patches and moved to a new base:** OpenVINO `2abe4c9` →
+`c9a09296d2a13e`, oneDNN `9c7a3b6d6cf4` → `ea401d0eac9f`.
+
+| dec-9 patch | What it does | OpenVINO PR | 2026-11-30 series | Acts on our IRs? |
+|---|---|---|---|---|
+| `0001-GPU-...` | ScatterElementsUpdate atomic-free row reduce, now sum/mean/min/max | #40578 | patch 1 (sum only) | yes (3 nodes) |
+| `0009-...` | review follow-up to #40578: i32 indices, fused post-ops, tests | #40578 | new | yes |
+| `0002`, `0003` | symmetric int8 DynamicQuantize fused into MVN / RMS | #40592 | patches 3, 4 | yes, INT8 IRs |
+| `0007` | same fusion into SwiGLU | #40854 | new | yes, INT8 IRs |
+| `0004` | boolean SDPA mask → `Select(mask, 0, -inf)`, so SDPA stays fused (replaces Fix 4) | #40605 | new | no: our text SDPA already gets a float mask and 4D KV |
+| `0005` | unset DQ group size → largest of 128 / 64 / 32 dividing K (replaces the K-pad) | #40660 | new | `_a64*` IRs only (K 10,944 → group 64); `_a128*` are already 128-aligned |
+| `0006` | `FullyConnectedUnbindSplit`: fused qkv FC split into one FC per part (replaces Fix 1 + 2) | #40799 | new | no: `split_qkv()` already exports three projections |
+| `0001-onednn` | Xe3 arch-`H` int8 GEMM `kernel.db` row, regenerated for the new oneDNN pin | none | patch 5 | B390 only |
+| dropped | Xe3 SDPA micro-kernel tiles | #40538 (closed) | patch 2 | the new base uses `sdpa_ocl` (#38441) |
+
+On the B390 the rebase alone moved INT8 sym from 133.4 to 130.6 ms (backbone) and 52.6 to 51.4 ms (denoise).
+
+**3. The K-pad is dropped because it is neutral on Xe3, not on a dGPU.** Patch 0005 leaves a K with no
+32-aligned divisor on 16-bit activations. Without padding, the RLDX MLP widths (10,922 and 4,304) have none.
+On the B390 that costs nothing (backbone 150.2 vs 150.0 ms with and without the K-pad), but the patch's own
+measurement shows the 8-bit path about 2× faster on a discrete card. On the B70, keep `--hidden-alignment`:
+64 is enough with patch 0005, 128 without it.
+
+**4. New B390 numbers** (`model_enabling_report.md`, filled in since 11-30). PTL box: Arc B390, Core Ultra X7
+358H, 61 GiB LPDDR5 at 9600 MT/s. Per graph: `benchmark_app -hint latency -nireq 1`, median. Whole step: Python
+harness including the host planner.
+
+| Arm | backbone | denoise | Whole policy step |
+|---|---|---|---|
+| PyTorch XPU bf16 eager | 359.3 ms | 118.6 ms | 484.7 ms |
+| PyTorch XPU bf16 `compile(max-autotune)` | 225.8 ms | 101.4 ms | 391.9 ms (8 graph breaks in place) |
+| OV bf16 stock IR | 267.4 ms | not measured | 377.9 ms |
+| OV bf16 optimized IR | 218.7 ms | 96.7 ms | not measured |
+| OV INT8 sym, pre-rebase build + old patches | 140.0 ms | 53.6 ms | **198.7 ms** |
+| OV INT8 sym, `c9a0929` + 9 patches | **130.6 ms** | **51.4 ms** | about 187 ms (derived, not measured) |
+
+- Closed loop on the B390, full RoboCasa protocol (1,200 episodes, `ptl-test`): INT8 sym **71.4 %** (857/1,200),
+  INT8 asym **72.3 %** (868/1,200). Ours on the B70: INT8 sym 72.75 %, INT8 asym 71.75 %. All four are inside
+  each other's ±2.5-point interval.
+- Single-step action cosine vs the torch golden: bf16 optimized 0.9999997, INT8 sym 0.9933, INT8 asym 0.9951.
+- INT8 sym uses 6.73 GB host memory, against 12.00 GB for bf16.
+- Both INT8 graphs run near the B390 memory roof: backbone 113.5 GB/s, denoise about 108 GB/s, against a
+  measured GEMM roof of 113 to 122 GB/s.
+- Rejected, not to reopen: INT4 weight-only (action cosine 0.78 to 0.94), FP8 W8A8 (slower than INT8), W8A16
+  (171.4 vs 137.6 ms backbone), per-token activation scales (146.1 ms), K-pad (neutral on the B390).
+- Remaining levers he lists: pipelining the host planner (about 2.5 % of wall time) and the denoise's small
+  ops (about 1.5 ms).
+
+Compared with ours: our B390 INT8 sym with the old patches takes 224.6 ms per `get_action`, his whole step
+198.7 ms on his pre-rebase build. Our NUC's memory runs at 8533 MT/s against his 9600 MT/s:
+224.6 × 8533 / 9600 ≈ 199.6 ms. For graphs at the memory roof, the memory speed alone accounts for the gap.
+
+**What it means for `dev-1.1`.** No change to RLDX-1 is needed. `dev-1.1` already does Fix 1/2/4 and the
+K-pad in torch (`split_qkv()`, additive mask with `repeat_interleave` KV, `--hidden-alignment`), so the
+existing `_a128_opt*` IRs run unchanged on the new build. The new patches that act on them are the scatter
+kernel (0001, 0009), the DynamicQuantize fusions (0002, 0003, 0007; INT8 only, the only ones that change
+numerics), the `sdpa_ocl` base and, on the B390 only, the oneDNN row. The torch-level changes still pay off:
+they make stock OpenVINO fast as well, the f16 IR needs `split_qkv()` (patch 0006 needs a byte-wide weight),
+and patch 0004 alone does not fuse our 5D GQA text attention.
+
+**Commands** (B70; on the B390 the same with the IRs copied over). Build the new series in a separate tree:
+`~/openvino` stays at `2abe4c9` with the old patches, to reproduce the earlier numbers.
+
+```bash
+# 1. OpenVINO c9a0929 + the 9 patches. Python bindings for the RLDX-1 venv (Python 3.10)
+P=~/git/RLWRLD-RLDX-1.1-ROBOCASA-main-dec-9/patches/ov
+git clone https://github.com/openvinotoolkit/openvino.git ~/openvino-c9a0 && cd ~/openvino-c9a0
+git checkout c9a09296d2a13e && git submodule update --init --recursive
+(cd src/plugins/intel_gpu/thirdparty/onednn_gpu && git checkout ea401d0eac9f && git apply "$P"/0001-onednn.patch)
+for p in "$P"/0001-GPU-*.patch "$P"/000{2,3,4,5,6,7,9}-*.patch; do
+  git apply --check "$p" && git apply "$p" && echo "applied $(basename "$p")" || break
+done
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_INTEL_GPU=ON -DENABLE_PYTHON=ON \
+    -DPython3_EXECUTABLE=$HOME/git/RLDX-1/.venv/bin/python
+cmake --build build -j"$(nproc)"
+
+# 2. Use the build tree instead of the pip openvino (the runners inherit the environment)
+cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py; R=run_scripts/export/eval_robocasa_openvino.sh
+OVB=~/openvino-c9a0/bin/intel64/Release
+export PYTHONPATH=$OVB/python LD_LIBRARY_PATH=$OVB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+.venv/bin/python -c "import openvino as ov; print(ov.get_version())"   # must name c9a0929, not 2abe4c9
+
+# 3. Latency on the existing IRs (no re-export). Compare with 71.8 / 75.1 ms (old patches) and 97.4 ms (f16, stock)
+for d in rldx11_robocasa_ov_a128_opt_int8sym rldx11_robocasa_ov_a128_opt_int8asym rldx11_robocasa_ov_a128_opt; do
+  .venv/bin/python $S bench --backend openvino --export-dir exports/$d --ov-device GPU.0 \
+      --observation fixtures/robocasa/000000 --iters 50 --report results/ov_opt/bench_c9a0_$d.json
+done
+
+# 4. Parity: the SwiGLU DQ fusion (0007) changes INT8 numerics. INT8 sym parity was never run on this IR
+.venv/bin/python $S parity --export-dir exports/rldx11_robocasa_ov_a128_opt_int8sym --fixtures fixtures/robocasa \
+    --ref-dtype fp32 --ref-cache fixtures/rldx11_robocasa_ref_fp32.npz --ov-devices GPU.0 --atol 0.15
+
+# 5. Closed loop. New RUN_NAME: manifest.json does not record the OpenVINO build, so a resume would mix builds
+N_EPISODES=5 TASKS=OpenDrawer,TurnOnStove bash $R rldx11_ov_a128_opt_int8sym_c9a0_smoke \
+    exports/rldx11_robocasa_ov_a128_opt_int8sym GPU.0 2
+nohup env N_EPISODES=50 bash $R rldx11_ov_a128_opt_int8sym_c9a0 \
+    exports/rldx11_robocasa_ov_a128_opt_int8sym GPU.0 > results/ov_opt/robocasa_c9a0.log 2>&1 &
+
+# Optional: check that patch 0006 replaces split_qkv() for INT8 (stock vs c9a0929 build, bench both)
+.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA --observation fixtures/robocasa/000000 \
+    --hidden-alignment 128 --no-split-vision-qkv --output exports/rldx11_robocasa_ov_a128_opt_noqkv
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_a128_opt_noqkv \
+    --output exports/rldx11_robocasa_ov_a128_opt_noqkv_int8sym --mode int8_sym
+```
 
 ## Precision
 
@@ -1557,6 +1678,8 @@ Latency:
 - [ ] Re-export GR-1 and LIBERO with the export optimizations; bench and parity.
 - [x] Try Chon-Ming's plugin patches on the B70 (source build `2abe4c9`): INT8 asym 78.3 → 75.1 ms
       (-4.1 %), INT8 sym 71.8 ms.
+- [ ] Build Chon-Ming's 2026-12-09 series (OpenVINO `c9a0929` + 9 patches); `bench` the `_a128_opt*` IRs on
+      the B70 and B390, INT8 sym parity, then full-protocol RoboCasa as `rldx11_ov_a128_opt_int8sym_c9a0`.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
 - [x] Optimized f16 IR on the B390 with the plugin patches: 368.7 → 346.1 ms (-6.1 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
