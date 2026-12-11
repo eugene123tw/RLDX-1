@@ -310,6 +310,7 @@ class Qwen3VLVisionAttention(nn.Module):
             )
         cos, sin = position_embeddings
         query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
+        token_major = (query_states, key_states, value_states)
 
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         key_states = key_states.transpose(0, 1).unsqueeze(0)
@@ -346,11 +347,12 @@ class Qwen3VLVisionAttention(nn.Module):
             if all(length == chunk for length in sequence_lengths):
                 # Equal-size images: one batched call instead of one per image.
                 # Direct 4D SDPA: the transformers wrapper traces to a 5D graph that
-                # OpenVINO GPU does not run as a fused kernel.
+                # OpenVINO GPU does not run as a fused kernel. A single permute from the
+                # token-major layout folds into SDPA; transpose + reshape + transpose does not.
                 count = len(sequence_lengths)
                 batched = [
-                    tensor.reshape(self.num_heads, count, chunk, -1).transpose(0, 1)
-                    for tensor in (query_states, key_states, value_states)
+                    tensor.reshape(count, chunk, self.num_heads, -1).transpose(1, 2)
+                    for tensor in token_major
                 ]
                 attn_output = F.scaled_dot_product_attention(
                     *batched,

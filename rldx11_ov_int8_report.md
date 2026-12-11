@@ -43,6 +43,10 @@ Chon-Ming's 2026-12-09 update moves his IR rewrites into a 9-patch OpenVINO seri
 B390 INT8 sym 130.6 ms backbone + 51.4 ms denoise, 71.4 % on the full RoboCasa protocol. Our IRs run on it
 without a re-export. On our B390 it brings INT8 sym to **214.1 ms** (from 224.6 ms on the old patches) and
 INT8 asym to **219.9 ms** (from 232.6 ms); see [Chon-Ming's workspace update](#chon-mings-workspace-update-2026-12-09).
+A layout fix in our batched vision attention (2026-12-11) removes 81 standalone Transpose kernels: B390 INT8
+sym **214.1 → 200.1 ms** per `get_action`. On the same NUC, Chon-Ming's own IR takes 212.5 ms per policy step;
+his "198 ms" is the `benchmark_app` sum of his two graphs (196.8 ms here), against 197.3 ms for ours; see
+[Gap to Chon-Ming's IR on the same NUC](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11).
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -246,6 +250,7 @@ graph does not compile on the GPU.
 |---|---|---|
 | `masked_scatter_rows`: each selected row is gathered by its rank (`cumsum` in int64) instead of compacting the mask. Used for the image-embedding scatter and the layer-4 motion-slot insert. | `layer_wrapper.py`, `adapter.py` | Static shapes, no `NonZero` (2 → 0 nodes, -4.5 ms on the B70 f16 IR). |
 | Batched vision attention: when all images have the same length, one direct 4D `F.scaled_dot_product_attention` call instead of one call per image through the transformers wrapper. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | Vision SDPA 324 → 27 nodes, all fused (the wrapper traced to 5D, which the GPU plugin decomposes). Falls back to the per-image loop for mixed sizes. |
+| Batched vision attention layout (2026-12-11, not committed yet): q/k/v go from the token-major `[S, H, D]` RoPE output to `[images, H, chunk, D]` with one reshape + transpose, instead of transpose, reshape, transpose. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | The single permute folds into SDPA; the old sequence left 81 `permute_ref` kernels (3 per block). Transpose 14.5 → 1.7 ms, B390 INT8 sym 214.1 → 200.1 ms. Bit-exact in torch. See [Gap to Chon-Ming's IR](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11). |
 | `split_qkv()`: three exact q/k/v `Linear`s instead of one `qkv` plus reshape/permute/unbind. Export only (`--no-split-vision-qkv` to skip). | `modeling_qwen3_vl.py`, `rldx_openvino.py` | Crop + Split 3.5 → 0.3 ms on the B70 (14.5 → 1.1 ms on the B390). +54 MatMuls. |
 | Text attention: additive float mask instead of a boolean one, and KV heads expanded with `repeat_interleave` instead of `enable_gqa=True`. | `qwen3vl_execution.py` (`_sdpa_attend`) | The 18 text SDPAs become 4D with a float mask, so the GPU runs them fused. They had never been fused, not even in the original IR. |
 | `--hidden-alignment` (64 or 128): zero-pads the SwiGLU / vision-MLP widths, using the padding upstream already applies for its `any:*` presets. Export flag only, no model change. | `rldx_openvino.py` | Avoids the slow INT8 GEMM fallback for K = 10,922 (`w3` 1.35 ms per call). 64 is enough; 128 adds about 1 % in INT8. |
@@ -629,14 +634,102 @@ inference precision (device default), 2 × 50 calls after 10 warm-up.
 
 - The new series gains another 10.5 ms (sym) and 12.7 ms (asym) on top of the old patches. Sym stays
   faster than asym, by 5.8 ms (8.0 ms with the old patches).
-- Scaled to his memory speed, 214.1 × 8533 / 9600 ≈ 190.3 ms, against his derived whole step of about
-  187 ms on the same build. The memory speed still accounts for nearly all of the gap.
+- Scaling by memory speed (214.1 × 8533 / 9600 ≈ 190.3 ms vs his derived 187 ms) suggested the memory speed
+  explains the gap. Running his IR on the same NUC shows it does not: see the next subsection.
 - The f16 IR and the B70 have not been benched on this build yet, and INT8 parity is still open: the
   SwiGLU DynamicQuantize fusion (0007) changes INT8 numerics.
 
-**What it means for `dev-1.1`.** No change to RLDX-1 is needed. `dev-1.1` already does Fix 1/2/4 and the
+#### Gap to Chon-Ming's IR on the same NUC (2026-12-11)
+
+Chon-Ming reported about 198 ms for INT8 sym on a B390 NUC with 8533 MT/s memory, against our 214.1 ms. To
+compare like for like, his `dev-9` workspace was run on our NUC: his export chain (`build_ir.sh`: export patches
+1 + 3, NNCF `INT8_ASYM`, `asym2sym.py`) and his two measurement methods, with the same `c9a0929` wheel as ours.
+
+**His two numbers.** `ov_export_scripts/bench.sh` runs `benchmark_app` per graph (`-hint latency -api async
+-nireq 1 -niter 50`, real inputs, denoise at `-infer_precision bf16`). His whole-step number is the median of 20
+`RldxOvPolicy.predict` calls, host planner included (there is no script for it; `demo.py` makes one call). The
+"198 ms" is the `benchmark_app` sum. His `model_enabling_report.md` lists 198.7 ms as a whole-step number, but
+measured on his 9600 MT/s box on the pre-rebase build.
+
+| Measurement, B390 NUC, `c9a0929` | His IR (2 graphs, bf16) | Ours before | **Ours after the fix** |
+|---|---|---|---|
+| Sum of GPU kernel times (`-report_type average_counters`) | 136.0 + 53.5 = 189.5 ms | 204.1 ms | **190.7 ms** |
+| `benchmark_app` median | 141.2 + 55.6 = 196.8 ms | 211.3 ms | **197.3 ms** (197.3 / 197.4 / 197.4) |
+| Time inside OpenVINO from Python | 149.9 + 56.7 = 206.6 ms | 212.6 ms (`bench` model) | **198.6 ms** |
+| Whole policy step | **212.5 ms** (planner 4.5, decode 0.2) | 214.1 ms (`bench` `get_action`) | **200.1 ms** (200.1 / 200.0) |
+
+- Each row adds one layer: kernel launch gaps and host-side scheduling (about 7 ms for both IRs), then the
+  Python call and input copies, then the host planner and decode.
+- Our whole step is now 12.4 ms faster than his. His IR loses about 16 ms to Python and host work, ours about
+  3 ms: he feeds 19 MB of pre-patchified `pixel_values` as f32 over two calls, and his planner takes 4.5 ms; our
+  graph takes the raw `uint8` frames (2.4 MB) and patchifies on the GPU.
+- His IR on our NUC is about 8 % slower than on his 9600 MT/s box (backbone 130.6 → 141.2 ms, denoise
+  51.4 → 55.6 ms), less than the 12.5 % memory-speed ratio.
+
+**Where the 14.6 ms of GPU time went** (per op type; his = backbone + denoise):
+
+| Op type | His | Ours before | Ours after | After − his | Cause |
+|---|---|---|---|---|---|
+| Transpose | 2.22 ms | 14.49 ms | 1.66 ms | -0.56 | 81 `permute_ref` kernels in the vision attention, removed by the fix |
+| RoPE | 4.37 | 9.29 | 7.97 | +3.60 | Text: our q/k norm runs inside the RoPE kernel (about +1.9 ms net of RMS); vision: 1.9 ms slower, not explained |
+| DynamicQuantize | 2.69 | 10.18 | 10.31 | +7.62 | 27 kernels (0.28 ms each) on the vision `linear_fc2` input (3072 × 4352): the 128 K-pad puts that FC on int8 activations |
+| FullyConnectedCompressed | 139.73 | 129.38 | 129.51 | -10.22 | His vision `linear_fc2` (17.7 ms) and denoise `w3` (7.7 ms) run on 16-bit activations (K 4304 and 10928 have no 32-aligned divisor) |
+| RMS | 4.06 | 2.36 | 2.36 | -1.70 | His text q/k norm runs as separate `rms` kernels |
+| Gather | 1.12 | 2.49 | 2.47 | +1.35 | `repeat_interleave` of the text K/V heads (1.45 ms); his SDPA takes the 8 KV heads directly |
+| GLU | 5.47 | 4.74 | 4.73 | -0.74 | |
+| **Total** | **189.54** | **204.12** | **190.66** | **+1.12** | |
+
+**The fix.** In the batched vision attention, q/k/v went `[S, H, D]` → `transpose(0, 1)` → `reshape(H, images,
+chunk, D)` → `transpose(0, 1)`. The reshape between the two permutes stops OpenVINO from folding them into the SDPA
+input order, so the first one ran as its own `permute_ref` kernel for q, k and v in all 27 blocks (about 0.16 ms
+each). Chon-Ming's export patch 3 goes straight from `[S, H, D]` with `reshape(images, chunk, H, D).permute(0, 2,
+1, 3)`. Ours now does the same: identical output in torch (`torch.equal`), OV CPU f32 vs torch fp32 1.1e-3 as
+before. The vision RoPE also got 1.3 ms faster.
+
+**What is left** (none of it changed yet):
+- The K-pad on the vision MLP is about +0.9 ms net here (quantize kernels +7.5 ms, int8 GEMM -6.6 ms). An export
+  flag that pads only the action model's `w3` would remove it on the B390; on the B70 the int8 path is about 2×
+  faster, so keep the pad there.
+- The text q/k norm fused into RoPE and the KV `repeat_interleave` cost about 3 ms together. His `torch.export`
+  trace keeps the 8 KV heads and SDPA stays fused on this build.
+- The vision RoPE is still 1.9 ms slower than his with the same shapes and kernel; the cause is not known.
+- Not done yet: INT8 sym parity on the new IR, f16 and INT8 asym re-exports, the B70.
+
+**Commands.** Ours (NUC, `c9a0929` wheel in the venv):
+
+```bash
+cd ~/git/RLDX-1; S=run_scripts/export/rldx_openvino.py
+.venv/bin/python $S export --model-path RLWRLD/RLDX-1.1-FT-ROBOCASA --observation fixtures/robocasa/000000 \
+    --hidden-alignment 128 --output exports/rldx11_robocasa_ov_opt_a128_tfix
+.venv/bin/python $S quantize --export-dir exports/rldx11_robocasa_ov_opt_a128_tfix \
+    --output exports/rldx11_robocasa_ov_opt_a128_tfix_int8sym --mode int8_sym
+.venv/bin/python $S bench --backend openvino --export-dir exports/rldx11_robocasa_ov_opt_a128_tfix_int8sym \
+    --ov-device GPU.0 --observation fixtures/robocasa/000000 --iters 50
+# benchmark_app: dump one real feed (wrap OpenVINORuntime.request.infer, save each input as <name>.npy), then
+.venv/bin/benchmark_app -m exports/rldx11_robocasa_ov_opt_a128_tfix_int8sym/rldx.xml -d GPU.0 -hint latency \
+    -api async -nireq 1 -niter 50 -i "$MAP" -iop position_ids:i64,raw_images.0:u8 \
+    [-report_type average_counters -report_folder <dir>]
+```
+
+His (`~/git/RLWRLD-RLDX-1.1-ROBOCASA-main-dev-9`, reusing the RLDX-1 venv instead of his 8.7 GB torch-XPU venv):
+
+```bash
+cd ~/git/RLWRLD-RLDX-1.1-ROBOCASA-main-dev-9
+export PY=~/git/RLDX-1/.venv/bin/python CKPT=~/rldx_work/ckpt OV_INSTALL=/nonexistent
+export OV_BUILD=~/git/RLDX-1/.venv/lib/python3.10/site-packages/openvino/libs   # the c9a0 wheel, not ~/openvino (2abe4c9)
+export BENCH=~/git/RLDX-1/.venv/bin/benchmark_app
+MODEL_SOURCE_SRC=~/git/RLDX-1 bash scripts/fetch_model_source.sh
+STOCK=0 bash ov_export_scripts/build_ir.sh
+VARIANT=int8_sym bash scripts/fetch_assets.sh --bench-inputs
+# The Python benchmark_app rejects uint8 .npy for bool inputs: convert pad_mask, motion_slot, compress to bool
+DEV=GPU.0 NITER=50 bash ov_export_scripts/bench.sh both int8_sym        # COUNTERS=1 for per-layer times
+# Whole step: RldxOvPolicy(device="GPU.0", variant="int8_sym"), demo.synthetic_observation, 5 warm-up + 20 predict()
+```
+
+**What it means for `dev-1.1`.** One change is needed: the vision-attention layout fix above (14 ms on the
+B390). Otherwise `dev-1.1` already does Fix 1/2/4 and the
 K-pad in torch (`split_qkv()`, additive mask with `repeat_interleave` KV, `--hidden-alignment`), so the
-existing `_a128_opt*` IRs run unchanged on the new build. The new patches that act on them are the scatter
+existing `_a128_opt*` IRs run on the new build without a re-export (the fix needs one). The new patches that act on them are the scatter
 kernel (0001, 0009), the DynamicQuantize fusions (0002, 0003, 0007; INT8 only, the only ones that change
 numerics), the `sdpa_ocl` base and, on the B390 only, the oneDNN row. The torch-level changes still pay off:
 they make stock OpenVINO fast as well, the f16 IR needs `split_qkv()` (patch 0006 needs a byte-wide weight),
@@ -1699,6 +1792,11 @@ Latency:
       (-4.1 %), INT8 sym 71.8 ms.
 - [x] Build Chon-Ming's 2026-12-09 series (OpenVINO `c9a0929` + 9 patches) and bench the INT8 IRs on the
       B390: sym 224.6 → 214.1 ms, asym 232.6 → 219.9 ms.
+- [x] Find the gap to Chon-Ming's IR on the same NUC: 81 vision-attention Transposes; fixed, B390 INT8 sym
+      214.1 → 200.1 ms (his IR: 212.5 ms per step).
+- [ ] Commit the vision-attention layout fix; INT8 sym parity on `_tfix_int8sym`; re-export f16 and INT8 asym
+      and re-bench them (B390 and B70).
+- [ ] Optional: pad only the action-model `w3` on the B390 (vision `fc2` K-pad costs about 0.9 ms net there).
 - [ ] On the `c9a0929` build: bench f16 on the B390 and all `_a128_opt*` IRs on the B70, INT8 sym parity,
       then full-protocol RoboCasa as `rldx11_ov_a128_opt_int8sym_c9a0`.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
