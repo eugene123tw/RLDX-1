@@ -1,8 +1,8 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, last updated 2026-12-11 (export optimizations, OV plugin patches, GR-1 full runs,
-RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update, B390 latency
-on his new `c9a0929` build).
+Date: 2026-11-18, last updated 2026-12-18 (export optimizations, OV plugin patches, GR-1 full runs,
+RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update, B390 and B70
+latency and RoboCasa INT8 sym closed loop on his new `c9a0929` build, upstream OpenVINO PR status).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -46,7 +46,11 @@ INT8 asym to **219.9 ms** (from 232.6 ms); see [Chon-Ming's workspace update](#c
 A layout fix in our batched vision attention (2026-12-11) removes 81 standalone Transpose kernels: B390 INT8
 sym **214.1 → 200.1 ms** per `get_action`. On the same NUC, Chon-Ming's own IR takes 212.5 ms per policy step;
 his "198 ms" is the `benchmark_app` sum of his two graphs (196.8 ms here), against 197.3 ms for ours; see
-[Gap to Chon-Ming's IR on the same NUC](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11).
+[Gap to Chon-Ming's IR on the same NUC](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11). On the B70, the
+same build with IRs re-exported with the fix gives INT8 sym **67.1 ms** (from 71.8 ms on the old patches) and
+INT8 asym **69.6 ms** (from 75.1 ms). That INT8 sym configuration scores **73.25 %** on the full RoboCasa
+protocol (879/1,200), against 72.75 % on the old patches and upstream's 73.1 % `compile`; see
+[INT8 sym on the `c9a0929` build](#result-int8-sym-on-the-c9a0929-build-full-protocol-24-tasks--50-episodes).
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -227,10 +231,10 @@ graph does not compile on the GPU.
 
 | Change | Where | Why |
 |---|---|---|
-| Local correlation gathered with plain indexing instead of `torch.diagonal` + pad + stack | `motion.py` (`STSSTransformation`) | OpenVINO has no `aten::diagonal` conversion rule. |
+| Local correlation gathered with plain indexing instead of `torch.diagonal` + pad + stack | `motion.py` (`STSSTransformation`) | OpenVINO has no `aten::diagonal` conversion rule. [#39529](https://github.com/openvinotoolkit/openvino/pull/39529) adds one; still open on 2026-12-18. |
 | Patchify split into two permutes, rank ≤ 8 | `tensor_image.py` | The previous single rank-10 permute exceeds the GPU plugin's rank limit. Output order is unchanged. |
 | RoPE ids: skip zero-length slice writes | `msat.py` (`_position_ids`) | OpenVINO constant folding fails on zero-element writes. |
-| `.mT` → `.transpose(-1, -2)` | `qwen3vl_execution.py` | No `aten::mT` conversion rule. |
+| `.mT` → `.transpose(-1, -2)` | `qwen3vl_execution.py` | No `aten::mT` conversion rule in 2026.4.1. [#38789](https://github.com/openvinotoolkit/openvino/pull/38789) (merged) adds one: the `c9a0929` build converts `.mT` with both TorchScript tracing and `torch.export`, with the correct output on CPU. The rewrite can go once RLDX-1 requires an OpenVINO release that has it. |
 | `original_inv_freq` gets its own storage (`clone()`) | `modeling_qwen3_vl.py` | Two buffers that alias one tensor break the tracer. |
 | Skip `create_causal_mask` when `text_attention` is planned | `modeling_qwen3_vl.py` | That mask is never used on the planned path, and its transformers vmap code does not trace. |
 | Empty tensors are not graph inputs | `export.py` (`_is_input`) | Constant folding crashes on empty inputs. |
@@ -250,7 +254,7 @@ graph does not compile on the GPU.
 |---|---|---|
 | `masked_scatter_rows`: each selected row is gathered by its rank (`cumsum` in int64) instead of compacting the mask. Used for the image-embedding scatter and the layer-4 motion-slot insert. | `layer_wrapper.py`, `adapter.py` | Static shapes, no `NonZero` (2 → 0 nodes, -4.5 ms on the B70 f16 IR). |
 | Batched vision attention: when all images have the same length, one direct 4D `F.scaled_dot_product_attention` call instead of one call per image through the transformers wrapper. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | Vision SDPA 324 → 27 nodes, all fused (the wrapper traced to 5D, which the GPU plugin decomposes). Falls back to the per-image loop for mixed sizes. |
-| Batched vision attention layout (2026-12-11, not committed yet): q/k/v go from the token-major `[S, H, D]` RoPE output to `[images, H, chunk, D]` with one reshape + transpose, instead of transpose, reshape, transpose. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | The single permute folds into SDPA; the old sequence left 81 `permute_ref` kernels (3 per block). Transpose 14.5 → 1.7 ms, B390 INT8 sym 214.1 → 200.1 ms. Bit-exact in torch. See [Gap to Chon-Ming's IR](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11). |
+| Batched vision attention layout (2026-12-11, commit `88578f2`): q/k/v go from the token-major `[S, H, D]` RoPE output to `[images, H, chunk, D]` with one reshape + transpose, instead of transpose, reshape, transpose. | `modeling_qwen3_vl.py` (`Qwen3VLVisionAttention`) | The single permute folds into SDPA; the old sequence left 81 `permute_ref` kernels (3 per block). Transpose 14.5 → 1.7 ms, B390 INT8 sym 214.1 → 200.1 ms. Bit-exact in torch. See [Gap to Chon-Ming's IR](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11). |
 | `split_qkv()`: three exact q/k/v `Linear`s instead of one `qkv` plus reshape/permute/unbind. Export only (`--no-split-vision-qkv` to skip). | `modeling_qwen3_vl.py`, `rldx_openvino.py` | Crop + Split 3.5 → 0.3 ms on the B70 (14.5 → 1.1 ms on the B390). +54 MatMuls. |
 | Text attention: additive float mask instead of a boolean one, and KV heads expanded with `repeat_interleave` instead of `enable_gqa=True`. | `qwen3vl_execution.py` (`_sdpa_attend`) | The 18 text SDPAs become 4D with a float mask, so the GPU runs them fused. They had never been fused, not even in the original IR. |
 | `--hidden-alignment` (64 or 128): zero-pads the SwiGLU / vision-MLP widths, using the padding upstream already applies for its `any:*` presets. Export flag only, no model change. | `rldx_openvino.py` | Avoids the slow INT8 GEMM fallback for K = 10,922 (`w3` 1.35 ms per call). 64 is enough; 128 adds about 1 % in INT8. |
@@ -265,25 +269,30 @@ DynamicQuantize fusion, oneDNN) live in the OpenVINO source build `2abe4c9`, not
 run on that build give a further -4 % (B70) to -8 % (B390) for INT8 asym. His IR rewrites were not ported:
 they match node names, width 1152 and bf16 constants, so they do not apply to our f16 IR.
 
-**Upstream OpenVINO PRs** (status 2026-12-08). These PRs put the group 4 changes and the plugin patches into
-OpenVINO itself, so that stock OpenVINO handles the unpatched RLDX-1 graph. None is merged yet.
+**Upstream OpenVINO and oneDNN PRs** (status checked on GitHub on 2026-12-18). These PRs put our group 2 and
+group 4 changes and the plugin patches into OpenVINO and oneDNN, so that stock OpenVINO handles the unpatched
+RLDX-1 graph. Of the 13 PRs, 5 are merged, 6 are open and 2 are closed.
 
-| Our change | OpenVINO PR | What the PR does | Does it replace ours? |
-|---|---|---|---|
-| `masked_scatter_rows` (group 4) | [#40616](https://github.com/openvinotoolkit/openvino/pull/40616) [PyTorch FE] | Converts a row-mask `masked_scatter` to static `CumSum` + `Gather`, no `NonZero` | Yes, at conversion time. Check that its `CumSum` runs in int32/int64: on bool, OV keeps 8 bits and wraps at 256 rows. |
-| Batched vision attention (group 4) | [#40844](https://github.com/openvinotoolkit/openvino/pull/40844) [Transformations] `SplitSDPAConcatFusion` | Merges `Split(Q,K,V) → N × SDPA → Concat` into one SDPA with the chunks as the batch; skips unequal splits and dynamic shapes | Yes for equal-size images (RoboCasa: 12 × 256 tokens). The merged SDPA must stay 4D with a non-boolean mask, or the GPU decomposes it. |
-| `split_qkv()` (group 4) | [#40799](https://github.com/openvinotoolkit/openvino/pull/40799) [GPU] split an FC whose output is unbound | Splits `FC → Reshape → [Transpose] → P × Gather` into P FCs, removing the wide output and the Gathers | INT8 IRs only: the weight must be a byte-wide constant, so the f16 IR still needs `split_qkv()`. The vision qkv passes the geometry and traffic gates (P = 3, part 1152, about 42 MB saved vs 14 MB added). |
-| Text attention: boolean mask → additive (group 4) | [#40605](https://github.com/openvinotoolkit/openvino/pull/40605) [GPU] keep SDPA fused when the mask is boolean | Rewrites a boolean mask to `Select(mask, 0, -inf)` before `CommonOptimizations`, so SDPA stays fused | The mask half only. Our trace with `enable_gqa=True` is 5D, which stays unfused even with a float mask, so the `repeat_interleave` KV expansion is still needed. PR: 226.4 → 216.5 ms on a graph with 45 SDPAs, 18 with boolean masks (the RLDX backbone: 27 vision + 18 text). |
-| `--hidden-alignment` (group 4) | [#40660](https://github.com/openvinotoolkit/openvino/pull/40660) [GPU] K-aligned dynamic-quantization group size | An unset group size becomes the largest of 128 / 64 / 32 that divides K (static shapes, N ≥ 3M), instead of always 128 | Partly. K = 10,922 and 4,304 have no 32-aligned divisor, so padding is still needed. But a 64-padded K (10,944) then stays on 8-bit activations, which likely explains the ~1 % INT8 gap between `_a64_opt` and `_a128_opt`; 128 would no longer be needed. |
-| Plugin patch 1: ScatterElementsUpdate | [#40578](https://github.com/openvinotoolkit/openvino/pull/40578) [GPU] atomic-free row-reduce kernel | Destination-driven reduction kernel when the indices are a Broadcast/Tile of one index per row | Yes if our 3 nodes pass its gate (fp16, static, axis 0). PR: 1.76 → 0.07 ms per node, 3 nodes per call, whole model 109.0 → 99.7 ms. Ours: 3.2 ms on the B70, 3 × 3.6 ms on the B390. |
-| Plugin patch 2: Xe3 SDPA tiles | [#40538](https://github.com/openvinotoolkit/openvino/pull/40538) [GPU] smaller SDPA micro-kernel tiles for iGPUs | Smaller prefill tiles for head sizes 65 to 128 | Closed 2026-12-08: `sdpa_micro` was replaced by `sdpa_ocl` ([#38441](https://github.com/openvinotoolkit/openvino/pull/38441)). Re-measure the B390 on a build with #38441 before porting the tiles again. |
-| Plugin patches 3, 4: DynamicQuantize fusion into MVN / RMS | [#40592](https://github.com/openvinotoolkit/openvino/pull/40592) [GPU] | The norm kernel writes the int8 activations and scales itself, so the separate `dynamic_quantize` node goes away (symmetric int8, group ≥ 32) | Yes for the INT8 IRs. PR: about -3.5 % on RLDX-1.1 RoboCasa. Targets the 421 DynamicQuantize kernels (15.9 ms) in the B390 profile. Review is open on f16 rounding vs the unfused path. |
-| — (not in Chon-Ming's patch set) | [#40854](https://github.com/openvinotoolkit/openvino/pull/40854) [GPU] DynamicQuantize fusion into SwiGLU | Same fusion, for `swiglu_gpu_opt` | Applies where the plugin forms a SwiGLU op ahead of an INT8 FC (MLP down projections). Not measured yet. |
-| Plugin patch 5 (INT8 GEMM, oneDNN) | none yet | | |
+| Our change | PR | Status | What the PR does | Does it replace ours? |
+|---|---|---|---|---|
+| `.mT` → `.transpose` (group 2) | [#38789](https://github.com/openvinotoolkit/openvino/pull/38789) [PyTorch FE] | merged | Adds an `aten::mT` conversion rule (part of a keypoint-detector coverage PR) | Yes, from the next OpenVINO release. Checked on the `c9a0929` build: `.mT` converts with tracing and `torch.export`, correct output on CPU. 2026.4.1 still needs the rewrite. |
+| `torch.diagonal` → plain indexing (group 2) | [#39529](https://github.com/openvinotoolkit/openvino/pull/39529) [PyTorch FE] | open, no approval | Adds an `aten::diagonal` converter (transpose/reshape + one `Gather`), for TorchScript, `torch.export` and `torch.compile` | Yes once merged. Until then the rewrite in `motion.py` stays. |
+| `masked_scatter_rows` (group 4) | [#40616](https://github.com/openvinotoolkit/openvino/pull/40616) [PyTorch FE] | open | Converts a row-mask `masked_scatter` to static `CumSum` + `Gather`, no `NonZero`; also adds a blocked integer `CumSum` on GPU | Yes, at conversion time. Check that its `CumSum` runs in int32/int64: on bool, OV keeps 8 bits and wraps at 256 rows. |
+| Batched vision attention (group 4) | [#40844](https://github.com/openvinotoolkit/openvino/pull/40844) [Transformations] `SplitSDPAConcatFusion` | open, approved | Merges `Split(Q,K,V) → N × SDPA → Concat` into one SDPA with the chunks as the batch; skips unequal splits and dynamic shapes | Yes for equal-size images (RoboCasa: 12 × 256 tokens). The merged SDPA must stay 4D with a non-boolean mask, or the GPU decomposes it. |
+| `split_qkv()` (group 4) | [#40799](https://github.com/openvinotoolkit/openvino/pull/40799) [GPU] split an FC whose output is unbound | open, no reviews | Splits `FC → Reshape → [Transpose] → P × Gather` into P FCs, removing the wide output and the Gathers | INT8 IRs only: the weight must be a byte-wide constant, so the f16 IR still needs `split_qkv()`. The vision qkv passes the geometry and traffic gates (P = 3, part 1152, about 42 MB saved vs 14 MB added). |
+| Text attention: boolean mask → additive (group 4) | [#40605](https://github.com/openvinotoolkit/openvino/pull/40605) [GPU] keep SDPA fused when the mask is boolean | merged 2026-12-18 | Rewrites a boolean mask to `Select(mask, 0, -inf)` before `CommonOptimizations`, so SDPA stays fused | The mask half only. Our trace with `enable_gqa=True` is 5D, which stays unfused even with a float mask, so the `repeat_interleave` KV expansion is still needed. PR: 226.4 → 216.5 ms on a graph with 45 SDPAs, 18 with boolean masks (the RLDX backbone: 27 vision + 18 text). |
+| `--hidden-alignment` (group 4) | [#40660](https://github.com/openvinotoolkit/openvino/pull/40660) [GPU] K-aligned dynamic-quantization group size | closed | An unset group size would have become the largest of 128 / 64 / 32 that divides K | No. The author closed it (better on the B390, worse on the B580) in favour of padding at IR export, so `--hidden-alignment` stays. |
+| Plugin patch 1: ScatterElementsUpdate | [#40578](https://github.com/openvinotoolkit/openvino/pull/40578) [GPU] atomic-free row-reduce kernel | open | Destination-driven reduction kernel when the indices are a Broadcast/Tile of one index per row | Yes if our 3 nodes pass its gate (fp16, static, axis 0). PR: 1.76 → 0.07 ms per node, 3 nodes per call, whole model 109.0 → 99.7 ms. Ours: 3.2 ms on the B70, 3 × 3.6 ms on the B390. |
+| Plugin patch 2: Xe3 SDPA tiles | [#40538](https://github.com/openvinotoolkit/openvino/pull/40538) [GPU] smaller SDPA micro-kernel tiles for iGPUs | closed | Smaller prefill tiles for head sizes 65 to 128 | Closed 2026-12-08: `sdpa_micro` was replaced by `sdpa_ocl` ([#38441](https://github.com/openvinotoolkit/openvino/pull/38441)). Re-measure the B390 on a build with #38441 before porting the tiles again. |
+| Plugin patches 3, 4: DynamicQuantize fusion into MVN / RMS | [#40592](https://github.com/openvinotoolkit/openvino/pull/40592) [GPU] | merged | The norm kernel writes the int8 activations and scales itself, so the separate `dynamic_quantize` node goes away (symmetric int8, group ≥ 32) | Yes for the INT8 IRs. PR: about -3.5 % on RLDX-1.1 RoboCasa. Targets the 421 DynamicQuantize kernels (15.9 ms) in the B390 profile. |
+| dec-9 patch 0007 | [#40854](https://github.com/openvinotoolkit/openvino/pull/40854) [GPU] DynamicQuantize fusion into SwiGLU | open | Same fusion, for `swiglu_gpu_opt` | Applies where the plugin forms a SwiGLU op ahead of an INT8 FC (MLP down projections). Not measured on its own. |
+| Plugin patch 5 (INT8 GEMM, oneDNN) | [oneDNN #6754](https://github.com/uxlfoundation/oneDNN/pull/6754) Xe3 int8 GEMM catalog entries | merged in oneDNN `main` | Three Xe3 `kernel.db` entries, size-restricted to the RLDX-1.1 backbone MLP matmuls (s8 activations with per-token group-128 scales, s8 weights with per-OC scales) | Yes on Xe3 (B390), once OpenVINO's oneDNN submodule is bumped past it. PR: 1.10–1.16× per GEMM. |
+| — | [#39594](https://github.com/openvinotoolkit/openvino/pull/39594) [GPU] constant subgraphs in `propagate_constants` | merged | Runs constant subgraphs one connected group at a time with the main program's kernels, so a weight and its reordered copy are not all alive at once | No RLDX change involved. Lowers peak memory while compiling large IRs, which matters for the 12 GB f16 IR on the B390's shared memory. Not measured on RLDX. |
 
-Even with all of these merged, RLDX-1 keeps groups 1 to 3: the conversion fixes, the VL-row rescale and the
-first-step untie (physical-ai-studio#1428). It also keeps `--hidden-alignment` (at least 32), the KV expansion
-for the text GQA and, for the f16 IR, `split_qkv()`.
+Even with all of these merged, RLDX-1 keeps groups 1 and 3 and most of group 2: the conversion fixes (all but
+`.mT`, and `torch.diagonal` until #39529 merges), the VL-row rescale and the first-step untie
+(physical-ai-studio#1428). It also keeps `--hidden-alignment` (#40660 was closed), the KV expansion for the text
+GQA and, for the f16 IR, `split_qkv()`.
 
 ### f16 overflow: upstream's fix
 
@@ -580,9 +589,9 @@ and the INT8 IRs are quantized from it without padding.
 | `0002`, `0003` | symmetric int8 DynamicQuantize fused into MVN / RMS | #40592 | patches 3, 4 | yes, INT8 IRs |
 | `0007` | same fusion into SwiGLU | #40854 | new | yes, INT8 IRs |
 | `0004` | boolean SDPA mask → `Select(mask, 0, -inf)`, so SDPA stays fused (replaces Fix 4) | #40605 | new | no: our text SDPA already gets a float mask and 4D KV |
-| `0005` | unset DQ group size → largest of 128 / 64 / 32 dividing K (replaces the K-pad) | #40660 | new | `_a64*` IRs only (K 10,944 → group 64); `_a128*` are already 128-aligned |
+| `0005` | unset DQ group size → largest of 128 / 64 / 32 dividing K (replaces the K-pad) | #40660 (closed) | new | `_a64*` IRs only (K 10,944 → group 64); `_a128*` are already 128-aligned |
 | `0006` | `FullyConnectedUnbindSplit`: fused qkv FC split into one FC per part (replaces Fix 1 + 2) | #40799 | new | no: `split_qkv()` already exports three projections |
-| `0001-onednn` | Xe3 arch-`H` int8 GEMM `kernel.db` row, regenerated for the new oneDNN pin | none | patch 5 | B390 only |
+| `0001-onednn` | Xe3 arch-`H` int8 GEMM `kernel.db` row, regenerated for the new oneDNN pin | oneDNN #6754 (merged) | patch 5 | B390 only |
 | dropped | Xe3 SDPA micro-kernel tiles | #40538 (closed) | patch 2 | the new base uses `sdpa_ocl` (#38441) |
 
 On the B390 the rebase alone moved INT8 sym from 133.4 to 130.6 ms (backbone) and 52.6 to 51.4 ms (denoise).
@@ -636,8 +645,31 @@ inference precision (device default), 2 × 50 calls after 10 warm-up.
   faster than asym, by 5.8 ms (8.0 ms with the old patches).
 - Scaling by memory speed (214.1 × 8533 / 9600 ≈ 190.3 ms vs his derived 187 ms) suggested the memory speed
   explains the gap. Running his IR on the same NUC shows it does not: see the next subsection.
-- The f16 IR and the B70 have not been benched on this build yet, and INT8 parity is still open: the
-  SwiGLU DynamicQuantize fusion (0007) changes INT8 numerics.
+- The f16 IR has not been benched on this build yet, and INT8 parity is still open: the SwiGLU
+  DynamicQuantize fusion (0007) changes INT8 numerics. The B70 numbers are below.
+
+**Measured on our B70 (2026-12-11).** OpenVINO `2027.0.0-24246-c9a09296d2a` (same wheel as on the B390),
+`Intel(R) Arc(TM) Pro B70 Graphics`. The IRs were re-exported from commit `88578f2`, which includes the
+vision-attention layout fix of the [next subsection](#gap-to-chon-mings-ir-on-the-same-nuc-2026-12-11)
+(`--hidden-alignment 128`, then `quantize --mode int8_sym` / `int8_asym`; named
+`exports/rldx11_robocasa_ov_opt_a128{,_int8sym,_int8asym}` on this machine). `bench`, fixture `000000`, f16
+inference precision (device default), 2 × 50 calls after 10 warm-up, run twice per IR; the table gives the
+mean of the two runs.
+
+| IR | get_action | model | repeats | vs old patches (`2abe4c9`) | vs stock, optimized IR | vs stock, 1/16 IR |
+|---|---|---|---|---|---|---|
+| INT8 sym, fix | **67.1 ms** | 65.8 ms | 66.9 / 67.1, 67.2 / 67.2 | 71.8 → 67.1 (-6.5 %) | not measured | 86.7 → 67.1 (-22.6 %) |
+| INT8 asym, fix | **69.6 ms** | 68.2 ms | 69.5 / 69.5, 69.5 / 69.6 | 75.1 → 69.6 (-7.3 %) | 78.3 → 69.6 (-11.1 %) | 89.7 → 69.6 (-22.4 %) |
+
+- Two things change at once against the old-patch rows: the OpenVINO build (`2abe4c9` → `c9a0929` + 9 patches)
+  and the IR (layout fix). The old `_a128_opt*` IRs are not on this machine any more, so the two cannot be
+  separated here. On the B390 the fix was worth 14 ms of GPU time; on the B70 all Transposes took 4.0 ms in
+  the f16 profile, so most of the B70 gain is likely the build.
+- Sym stays faster than asym, by 2.5 ms (3.3 ms with the old patches).
+- The B390 is 3.0 times slower than the B70 for INT8 sym (200.1 vs 67.1 ms).
+- Closed loop of the INT8 sym IR on this build: 73.25 % on the full protocol, see
+  [INT8 sym on the `c9a0929` build](#result-int8-sym-on-the-c9a0929-build-full-protocol-24-tasks--50-episodes).
+- Not done yet: the f16 IR (`rldx11_robocasa_ov_opt_a128`, exported) on this build and INT8 parity.
 
 #### Gap to Chon-Ming's IR on the same NUC (2026-12-11)
 
@@ -693,7 +725,8 @@ before. The vision RoPE also got 1.3 ms faster.
 - The text q/k norm fused into RoPE and the KV `repeat_interleave` cost about 3 ms together. His `torch.export`
   trace keeps the 8 KV heads and SDPA stays fused on this build.
 - The vision RoPE is still 1.9 ms slower than his with the same shapes and kernel; the cause is not known.
-- Not done yet: INT8 sym parity on the new IR, f16 and INT8 asym re-exports, the B70.
+- Not done yet: INT8 sym parity on the new IR, f16 and INT8 asym re-exports on the B390. The B70 re-exports
+  are done (INT8 sym 67.1 ms, asym 69.6 ms; see above).
 
 **Commands.** Ours (NUC, `c9a0929` wheel in the venv):
 
@@ -1282,6 +1315,104 @@ Observations:
   (75.8 %), against 175/240 (72.9 %) then, with the same export, seeds and protocol. So the closed loop
   is not bit-reproducible across runs. Differences of a few points between runs are expected.
 
+### Result: INT8 sym on the `c9a0929` build, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_EPISODES=50 bash $R rldx11_ov_int8sym_opt exports/rldx11_robocasa_ov_opt_a128_int8sym GPU.0
+```
+
+Export `exports/rldx11_robocasa_ov_opt_a128_int8sym` (`int8_sym`, `vl_row_scale` 1/64,
+`--hidden-alignment 128`, export optimizations and the vision-attention layout fix, commit `88578f2`) on the
+B70 (`GPU.0`) of this machine, served by OpenVINO `2027.0.0-24246-c9a09296d2a` (`c9a0929` + Chon-Ming's 9
+patches): the 67.1 ms configuration of
+[Measured on our B70](#chon-mings-workspace-update-2026-12-09). Same protocol as the other RoboCasa runs: f16
+inference precision (device default), seed 42, 5 lanes × 10 episodes per task, 16 actions per call, 720
+steps (1,000 for `OpenDoubleDoor`), `MAX_PARALLEL=4`. Outputs are in
+`output_final/robocasa/rldx11_ov_int8sym_opt/`.
+
+| | Value |
+|---|---|
+| **Success** | **73.25 % (879/1,200)** |
+| 95 % binomial interval | about ±2.5 points (70.7 % to 75.8 %) |
+| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (+0.15 points), 71.4 % `any:fp8` (+1.85 points); README 72.3 % |
+| OV INT8 sym, old IR + old patches (`2abe4c9`, this machine) | 72.75 % (+0.5 points) |
+| OV INT8 asym, unoptimized IR, stock OpenVINO (second machine) | 71.75 % (+1.5 points) |
+| Chon-Ming, INT8 sym on the B390 (`ptl-test`) | 71.4 % (+1.85 points) |
+| Policy calls | 29,682 (mean 24.7 per episode) |
+| Wall time | about 3 h 28 min (2026-12-11, 15:59 to 19:27) |
+| Server errors | none (no error or traceback in `server.log` or any of the 24 `eval.log`) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| vs upstream `compile` (73.1 %) | +0.15 points | 0.08 | 0.93 |
+| vs upstream `any:fp8` (71.4 %) | +1.85 points | 1.01 | 0.31 |
+| vs OV INT8 sym, old IR + old patches (72.75 %) | +0.5 points | 0.28 | 0.78 |
+| vs OV INT8 asym (71.75 %) | +1.5 points | 0.82 | 0.41 |
+
+The fastest configuration so far (67.1 ms on the B70) matches upstream `compile` on the full protocol. The new
+plugin patches change INT8 numerics (the SwiGLU DynamicQuantize fusion, 0007), and the layout fix changes the
+graph; neither costs measurable accuracy. Open-loop parity of this IR is still not measured.
+
+The wall time is 1 h 14 min shorter than the old INT8 sym run (4 h 42 min) with about the same number of
+calls. The 4.7 ms per call saved accounts for about 2.5 min of that; the rest is simulator and host load.
+
+By task family:
+
+| Family | Tasks | INT8 sym, `c9a0929` | INT8 sym, `2abe4c9` | INT8 asym |
+|---|---|---|---|---|
+| Drawer (open/close) | 2 | 95.0 % (95/100) | 94.0 % | 95.0 % |
+| Sink (faucet on/off, spout) | 3 | 97.3 % (146/150) | 94.0 % | 94.7 % |
+| Microwave (on/off) | 2 | 92.0 % (92/100) | 91.0 % | 90.0 % |
+| Doors (open/close, single/double) | 4 | 90.5 % (181/200) | 87.5 % | 85.5 % |
+| Coffee (setup mug, serve mug, press button) | 3 | 76.0 % (114/150) | 76.7 % | 74.7 % |
+| Pick and place | 8 | 53.75 % (215/400) | 54.75 % | 55.0 % |
+| Stove (on/off) | 2 | 36.0 % (36/100) | 38.0 % | 31.0 % |
+
+Per task, sorted by success on the `c9a0929` build. Mean policy calls over all episodes and over successful
+ones; the limit is 45 calls, or 63 for `OpenDoubleDoor`:
+
+| Task | INT8 sym, `c9a0929` | Rate | Mean calls (all / success) | INT8 sym, `2abe4c9` | INT8 asym |
+|---|---|---|---|---|---|
+| CloseDrawer | 50/50 | 100 % | 12.3 / 12.3 | 50/50 | 50/50 |
+| TurnOffMicrowave | 50/50 | 100 % | 14.1 / 14.1 | 49/50 | 50/50 |
+| TurnOnSinkFaucet | 50/50 | 100 % | 15.3 / 15.3 | 48/50 | 46/50 |
+| CloseSingleDoor | 49/50 | 98 % | 16.8 / 16.2 | 50/50 | 49/50 |
+| CoffeePressButton | 49/50 | 98 % | 8.4 / 7.7 | 49/50 | 49/50 |
+| TurnSinkSpout | 49/50 | 98 % | 9.4 / 8.6 | 46/50 | 49/50 |
+| CloseDoubleDoor | 47/50 | 94 % | 25.6 / 24.3 | 43/50 | 44/50 |
+| OpenDoubleDoor | 47/50 | 94 % | 45.1 / 43.9 | 44/50 | 40/50 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 14.0 / 12.0 | 47/50 | 47/50 |
+| OpenDrawer | 45/50 | 90 % | 16.7 / 13.5 | 44/50 | 45/50 |
+| TurnOnMicrowave | 42/50 | 84 % | 19.3 / 14.5 | 42/50 | 40/50 |
+| CoffeeServeMug | 40/50 | 80 % | 25.8 / 21.1 | 40/50 | 42/50 |
+| PnPCounterToSink | 40/50 | 80 % | 28.8 / 24.8 | 36/50 | 42/50 |
+| OpenSingleDoor | 38/50 | 76 % | 23.3 / 16.4 | 38/50 | 38/50 |
+| PnPSinkToCounter | 37/50 | 74 % | 23.7 / 16.3 | 39/50 | 37/50 |
+| PnPStoveToCounter | 35/50 | 70 % | 25.2 / 16.8 | 31/50 | 34/50 |
+| PnPCounterToCab | 30/50 | 60 % | 27.5 / 15.8 | 29/50 | 28/50 |
+| CoffeeSetupMug | 25/50 | 50 % | 30.3 / 15.7 | 26/50 | 21/50 |
+| PnPCounterToStove | 23/50 | 46 % | 34.5 / 22.1 | 33/50 | 26/50 |
+| PnPCabToCounter | 22/50 | 44 % | 33.3 / 18.4 | 22/50 | 19/50 |
+| TurnOnStove | 20/50 | 40 % | 32.0 / 12.6 | 22/50 | 19/50 |
+| TurnOffStove | 16/50 | 32 % | 34.1 / 10.9 | 16/50 | 12/50 |
+| PnPCounterToMicrowave | 14/50 | 28 % | 40.1 / 27.4 | 12/50 | 16/50 |
+| PnPMicrowaveToCounter | 14/50 | 28 % | 38.1 / 20.2 | 17/50 | 18/50 |
+
+Observations:
+- All 321 failures ran to the step limit. No episode ended early, and nothing crashed or errored on the
+  server.
+- The weak tasks are the same as in the two earlier runs: the stove (`TurnOffStove` 32 %, `TurnOnStove`
+  40 %), microwave pick and place (28 % both ways) and `PnPCabToCounter` (44 %). Three INT8 runs on two
+  OpenVINO builds and two machines agree, which points further at the checkpoint; an f16 or torch run on
+  the same protocol is still needed to confirm.
+- Against the old INT8 sym run, the new one is above on 10 tasks, equal on 8 and below on 6. The largest
+  gap is `PnPCounterToStove` (33 → 23, p ≈ 0.04 on its own, not significant over 24 tasks; INT8 asym had
+  26). The rest are within 4 episodes. Doors (+3 points) and sink (+3.3 points) gain most at family level.
+- Per lane (scene layout seed), success ranges from 167/240 (69.6 %, lane 3) to 187/240 (77.9 %, lane 1).
+  Lane 3 is the hardest and lane 1 the easiest in both INT8 sym runs.
+- Episodes 0 and 1 of every lane scored 177/240 (73.75 %), against 175/240 and 182/240 in the INT8 asym
+  runs on the same seeds.
+
 ## GR-1 Tabletop (`RLDX-1.1-FT-GR1`): validation plan
 
 Upstream asked for GR-1 tabletop success rates of the f16 and INT8 builds next to a bf16 run on the
@@ -1766,6 +1897,7 @@ Observations:
 | Second B70 machine: `output_final/robocasa/rldx11_ov_int8asym/`, `output_final/gr1_tabletop/rldx11_gr1_ov_int8asym/` | Full-protocol INT8 asym runs (not copied here) |
 | `RLDX-1/output_final/gr1_tabletop/rldx11_gr1_ov_f16/` | Full-protocol GR-1 OV f16 run |
 | `RLDX-1/output_final/robocasa/rldx11_ov_a128_opt_int8sym/` | Full-protocol RoboCasa INT8 sym run, optimized IR + OV plugin patches |
+| `RLDX-1/output_final/robocasa/rldx11_ov_int8sym_opt/` | Full-protocol RoboCasa INT8 sym run, layout-fix IR on the `c9a0929` build (2026-12-11) |
 | `RLDX-1/output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` | Full-protocol GR-1 torch bf16 `compile` run (A100, upstream `eval_gr1.sh`) |
 
 ## TODO
@@ -1794,11 +1926,14 @@ Latency:
       B390: sym 224.6 → 214.1 ms, asym 232.6 → 219.9 ms.
 - [x] Find the gap to Chon-Ming's IR on the same NUC: 81 vision-attention Transposes; fixed, B390 INT8 sym
       214.1 → 200.1 ms (his IR: 212.5 ms per step).
-- [ ] Commit the vision-attention layout fix; INT8 sym parity on `_tfix_int8sym`; re-export f16 and INT8 asym
-      and re-bench them (B390 and B70).
+- [x] Commit the vision-attention layout fix (`88578f2`).
+- [x] Re-export with the fix and bench INT8 on the B70 (`c9a0929` build): sym 67.1 ms, asym 69.6 ms.
+- [ ] INT8 sym parity on `_tfix_int8sym`; re-export f16 and INT8 asym on the B390 and re-bench; bench the
+      re-exported f16 IR on the B70.
 - [ ] Optional: pad only the action-model `w3` on the B390 (vision `fc2` K-pad costs about 0.9 ms net there).
-- [ ] On the `c9a0929` build: bench f16 on the B390 and all `_a128_opt*` IRs on the B70, INT8 sym parity,
-      then full-protocol RoboCasa as `rldx11_ov_a128_opt_int8sym_c9a0`.
+- [x] Full-protocol RoboCasa, INT8 sym layout-fix IR on the `c9a0929` build (B70): 73.25 % (879/1,200),
+      as `rldx11_ov_int8sym_opt`.
+- [ ] On the `c9a0929` build: bench f16 on the B390 and the B70, INT8 sym parity.
 - [x] Bench the optimized INT8 asym IR on the B390: 283.0 → 251.7 ms (-11 %).
 - [x] Optimized f16 IR on the B390 with the plugin patches: 368.7 → 346.1 ms (-6.1 %).
 - [x] Bench the optimized f16 and INT8 sym IRs on the B390: f16 395.1 → 368.7 ms (-6.7 %), sym
@@ -1855,3 +1990,6 @@ Engineering:
 - [x] Keep exports in `exports/`: RoboCasa and GR-1 are there. The LIBERO IRs in `/tmp` were lost; re-export
       them into `exports/`.
 - [x] Commit `run_scripts/export/` and the model changes (on `dev-1.1-chon-ming`).
+- [ ] Drop the `.mT` rewrite once the minimum OpenVINO release includes #38789; drop the `torch.diagonal`
+      rewrite after #39529 merges and ships (check both against stock OpenVINO before removing).
+- [ ] Bump OpenVINO's oneDNN past #6754 (or wait for the release that does) and re-bench the B390.
