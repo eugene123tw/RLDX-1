@@ -200,11 +200,8 @@ def _sdpa_attend(query, key, value, layout, scale):
     positions = torch.arange(batch * length, device=query.device)
     segment = (layout.cu_seqlens <= positions[:, None]).sum(-1).view(batch, 1, length)
     causal = torch.ones(length, length, dtype=torch.bool, device=query.device).tril()
-    # Same-segment causal mask: token i attends to j iff both are in one sequence and j <= i.
-    # transpose, not .mT: OpenVINO has no aten::mT conversion rule.
-    mask = (segment.transpose(-1, -2) == segment).unsqueeze(1) & causal
-    # Additive, not boolean, and 4D (no enable_gqa): OpenVINO GPU decomposes SDPA otherwise.
-    mask = torch.where(mask, 0.0, float("-inf")).to(query.dtype)
+    mask = (segment.mT == segment).unsqueeze(1) & causal
+    # 4D, not enable_gqa: OpenVINO GPU does not fuse the 5D SDPA that enable_gqa traces to.
     groups = query.shape[1] // key.shape[1]
     attended = F.scaled_dot_product_attention(
         query,

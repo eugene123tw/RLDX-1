@@ -7,19 +7,24 @@ every tensor leaf of the planned batch becomes a graph input and every non-tenso
 (host layout, plan sizes) is baked in. A request whose non-tensor leaves or tensor
 shapes differ from the exported ones is rejected instead of silently run.
 
+OpenVINO must be 2027.0.0 or newer: build it from the patch series in
+https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA (``openvino_library/BUILD.md``) and install
+the wheel into ``.venv`` (steps in ``rldx11_ov_int8_report.md``). Run with ``.venv/bin/python``:
+``uv run`` syncs the venv and removes the wheel.
+
 Subcommands (run from the repo root):
 
     # 1. Serve the CUDA reference for a benchmark and record what the simulator sends.
-    uv run python run_scripts/export/rldx_openvino.py serve \
+    .venv/bin/python run_scripts/export/rldx_openvino.py serve \
         --model-path RLWRLD/RLDX-1.1-FT-LIBERO --record-dir fixtures/libero --port 20000
 
     # 2. Export (fp32 CPU trace, FP16 weights, f16-safe action head).
-    uv run --with openvino==2026.4.1 python run_scripts/export/rldx_openvino.py export \
+    .venv/bin/python run_scripts/export/rldx_openvino.py export \
         --model-path RLWRLD/RLDX-1.1-FT-LIBERO --observation fixtures/libero/000000 \
         --output exports/rldx11_libero_ov
 
     # 3. Open-loop parity: upstream torch vs OpenVINO with shared noise.
-    uv run --with openvino==2026.4.1 python run_scripts/export/rldx_openvino.py parity \
+    .venv/bin/python run_scripts/export/rldx_openvino.py parity \
         --export-dir exports/rldx11_libero_ov --fixtures fixtures/libero --ov-devices CPU GPU
 
     # 4. Closed loop: LIBERO eval against the OpenVINO server (batch-1 export -> N_ENVS=1).
@@ -81,6 +86,21 @@ F16_MAX = 65504.0
 # Upstream's recipe (MSAT.rescale_vl_rows): GR1's 3.85e5 VL-row peak drops to ~6e3.
 F16_SAFE_VL_ROW_SCALE = 1 / 64
 TRANSFORMERS_KWARGS = {"trust_remote_code": False, "use_fast": True}
+OV_MIN_MAJOR = 2027
+OV_BUILD_DOC = "https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA/blob/main/openvino_library/BUILD.md"
+
+
+def import_openvino():
+    """Import OpenVINO, refusing releases older than the patched 2027.0.0 build."""
+    import openvino as ov
+
+    version = ov.get_version()
+    if int(version.split(".")[0]) < OV_MIN_MAJOR:
+        raise SystemExit(
+            f"OpenVINO {version} is too old: build 2027.0.0 from {OV_BUILD_DOC} and install its wheel "
+            "into .venv (see rldx11_ov_int8_report.md)"
+        )
+    return ov
 
 
 # --------------------------------------------------------------------------- #
@@ -248,7 +268,7 @@ class OpenVINORuntime:
         precision: str | None = None,
         extra_config: dict[str, str] | None = None,
     ):
-        import openvino as ov
+        ov = import_openvino()
 
         self.meta = json.loads((export_dir / META_FILE).read_text())
         config = {} if precision is None else {"INFERENCE_PRECISION_HINT": precision}
@@ -335,7 +355,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     check that text-bucket padding is exact, apply the f16-safe patches (checked exact in
     fp32), convert and save the IR, then optionally run it once on ``--check-device``.
     """
-    import openvino as ov
+    ov = import_openvino()
 
     torch.manual_seed(0)
     tag = _tag(args.embodiment_tag)
@@ -687,7 +707,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
 def cmd_quantize(args: argparse.Namespace) -> int:
     """NNCF weight compression of an exported IR (data-free, per-channel unless --group-size)."""
     import nncf
-    import openvino as ov
+
+    ov = import_openvino()
 
     meta = json.loads((args.export_dir / META_FILE).read_text())
     model = ov.Core().read_model(str(args.export_dir / XML_FILE))

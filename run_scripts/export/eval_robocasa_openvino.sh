@@ -13,7 +13,10 @@
 #
 # One-time setup on a fresh machine (from the repo root, branch with run_scripts/export/):
 #   1. Model venv:     uv sync --python 3.10
-#                      uv pip install --python .venv/bin/python openvino==2026.4.1 nncf==3.4.0
+#      OpenVINO:       2027.0.0 built from the patch series in
+#                      https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA (openvino_library/BUILD.md),
+#                      configured with -DENABLE_WHEEL=ON -DPython3_EXECUTABLE=$PWD/.venv/bin/python, then
+#                      uv pip install --python .venv/bin/python <openvino>/build/wheels/openvino-2027.*.whl nncf==3.4.0
 #      Later `uv sync` / `uv run` remove openvino and nncf again; reinstall them after.
 #   2. Intel GPU:      compute runtime installed, so the device shows in
 #                      .venv/bin/python -c "import openvino as ov; print(ov.Core().available_devices)"
@@ -80,8 +83,9 @@ import os, sys
 try:
     import openvino as ov
 except ImportError:
-    sys.exit("[ERROR] openvino is not in the model venv; see setup step 1:\n"
-             "        uv pip install --python .venv/bin/python openvino==2026.4.1 nncf==3.4.0")
+    sys.exit("[ERROR] openvino is not in the model venv; see setup step 1 (OpenVINO 2027.0.0 wheel)")
+if int(ov.get_version().split(".")[0]) < 2027:
+    sys.exit(f"[ERROR] OpenVINO {ov.get_version()} is too old; see setup step 1 (OpenVINO 2027.0.0 wheel)")
 device = os.environ["OV_DEVICE"]
 available = ov.Core().available_devices
 if device not in available and device not in {d.split(".")[0] for d in available}:

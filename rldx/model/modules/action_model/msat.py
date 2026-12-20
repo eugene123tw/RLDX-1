@@ -202,17 +202,13 @@ class JointBase(ModelMixin, ConfigMixin):
         """RoPE ids over [VL | time | body | P]: VL on axis 0 (rope_vl_sa only), time and body
         on axis 1 with the body starting at ``first``, P on axis 1 with axis 0 set to 1."""
         ids = torch.zeros(batch, n_vl + n_time + n_body + n_p, 2, dtype=torch.long, device=device)
-        # Skip empty slices: exporters (OpenVINO) cannot constant-fold zero-element writes.
-        if self.positional_embeddings == "rope_vl_sa" and n_vl:
+        if self.positional_embeddings == "rope_vl_sa":
             ids[:, :n_vl, 0] = torch.arange(n_vl, device=device)
         body = n_vl + n_time
-        if n_time:
-            ids[:, n_vl:body, 1] = torch.arange(n_time, device=device)
-        if n_body:
-            ids[:, body : body + n_body, 1] = torch.arange(first, first + n_body, device=device)
-        if n_p:
-            ids[:, body + n_body :, 0] = 1
-            ids[:, body + n_body :, 1] = torch.arange(n_p, device=device)
+        ids[:, n_vl:body, 1] = torch.arange(n_time, device=device)
+        ids[:, body : body + n_body, 1] = torch.arange(first, first + n_body, device=device)
+        ids[:, body + n_body :, 0] = 1
+        ids[:, body + n_body :, 1] = torch.arange(n_p, device=device)
         return ids
 
     @staticmethod

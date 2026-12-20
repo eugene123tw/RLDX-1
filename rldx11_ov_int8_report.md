@@ -2,7 +2,8 @@
 
 Date: 2026-11-18, last updated 2026-12-20 (export optimizations, OV plugin patches, GR-1 full runs,
 RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update, B390 and B70
-latency and RoboCasa INT8 sym and f16 closed loop on his new `c9a0929` build, upstream OpenVINO PR status).
+latency and RoboCasa INT8 sym and f16 closed loop on his new `c9a0929` build, upstream OpenVINO PR status,
+OpenVINO 2027.0.0 now required and built from Chon-Ming's patch series, zero-length slice guard dropped).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -73,7 +74,7 @@ The checkpoint row is for the LIBERO runs; RoboCasa and GR-1 have their own sect
 | Device | Intel Arc Pro B70 (`GPU.0`). `GPU.1` is the RTX 3090 through OpenCL; do not use it |
 | Second device | Arc B390 iGPU of an ASUS NUC (Core Ultra X7 358H, 32 GB LPDDR5 shared), latency only |
 | Host | i9-10980XE, 125 GB RAM; RTX 3090 used for torch references |
-| Software | OpenVINO 2026.4.1 (pip), or the source build `2abe4c9` with Chon-Ming's plugin patches where a row says "+ OV plugin patches"; NNCF 3.4.0; RLDX-1 `v1.1.0` + the export code on `dev-1.1-chon-ming` |
+| Software | OpenVINO 2026.4.1 (pip), or the source build `2abe4c9` with Chon-Ming's plugin patches where a row says "+ OV plugin patches", or `2027.0.0-24246-c9a09296d2a` (`c9a0929` + Chon-Ming's 9 patches) where a row says so; NNCF 3.4.0; RLDX-1 `v1.1.0` + the export code on `dev-1.1-chon-ming`. Since 2026-12-20 the export scripts require OpenVINO 2027.0.0 or newer, built as described in [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine) |
 | Export | fp32 CPU trace → IR with FP16 weights, static shapes, batch 1 |
 
 ### LIBERO pipeline
@@ -114,10 +115,16 @@ optimizations. On the B70, `bench` gave 89.0 ms for INT8 asym and `parity` repro
 the `_a64_opt` numbers of
 [RoboCasa export optimizations](#robocasa-export-optimizations-from-chon-ming-2026-12-01) instead (INT8 asym
 about 79 ms, parity max 9.95e-2). Copied `exports/rldx11_robocasa_ov_a64*` IRs are the unoptimized ones.
+Those checks used pip OpenVINO 2026.4.1. Since 2026-12-20 `rldx_openvino.py` and the eval runners refuse
+anything older than 2027.0.0, so step 2 builds OpenVINO from the patch series in Chon-Ming's repository
+([intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA](https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA/tree/main),
+`openvino_library/BUILD.md` and `patches/ov/SERIES.md`) as a wheel for the model venv. That build step has
+not been re-run end to end on a fresh machine; it is the recipe of the wheel in this machine's venv.
 
 Requirements: Linux x86_64 with `git` and [`uv`](https://docs.astral.sh/uv/), an Intel GPU with its
 compute runtime (driver) installed, and a user that can open `/dev/dri/renderD*` (usually the `render`
-group). No CUDA is needed. Disk: venv 6.5 GB, checkpoint 13 GB, and 12 GB (f16) or 5.7 GB (INT8) per IR.
+group). No CUDA is needed. Building OpenVINO also needs `cmake` and a C++17 compiler. Disk: venv 6.5 GB,
+checkpoint 13 GB, and 12 GB (f16) or 5.7 GB (INT8) per IR.
 
 ```bash
 # 1. Code: the fork's dev-1.1-chon-ming branch (upstream v1.1.0 lacks run_scripts/export and the export patches)
@@ -126,8 +133,24 @@ cd ~/git/RLDX-1
 
 # 2. Model venv. flash-attn needs CUDA to build and the export script runs PyTorch SDPA, so skip it
 uv sync --python 3.10 --no-install-package flash-attn
+# OpenVINO 2027.0.0: base c9a09296d2a13e + Chon-Ming's patch series (8 OpenVINO patches, 1 oneDNN patch),
+# built as a wheel for this venv's Python 3.10. Pins and patch list: openvino_library/BUILD.md in his repo
+git clone https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA.git ~/git/RLWRLD-RLDX-1.1-ROBOCASA
+P=~/git/RLWRLD-RLDX-1.1-ROBOCASA/patches/ov
+git clone https://github.com/openvinotoolkit/openvino.git ~/openvino-c9a0 && cd ~/openvino-c9a0
+git checkout c9a09296d2a13e && git submodule update --init --recursive
+(cd src/plugins/intel_gpu/thirdparty/onednn_gpu && git checkout ea401d0eac9f && git apply "$P"/0001-onednn.patch)
+for p in "$P"/0001-GPU-*.patch "$P"/000{2,3,4,5,6,7,9}-*.patch; do
+  git apply --check "$p" && git apply "$p" && echo "applied $(basename "$p")" || break
+done
+uv pip install --python ~/git/RLDX-1/.venv/bin/python -r src/bindings/python/wheel/requirements-dev.txt
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_INTEL_GPU=ON -DENABLE_PYTHON=ON -DENABLE_WHEEL=ON \
+    -DENABLE_TESTS=OFF -DPython3_EXECUTABLE=$HOME/git/RLDX-1/.venv/bin/python
+cmake --build build -j"$(nproc)"
+cd ~/git/RLDX-1
 # openvino/nncf are not in uv.lock: reinstall them after every later `uv sync` or `uv run`
-uv pip install --python .venv/bin/python openvino==2026.4.1 nncf==3.4.0
+uv pip install --python .venv/bin/python ~/openvino-c9a0/build/wheels/openvino-2027.0.0-*-cp310-*.whl nncf==3.4.0
+.venv/bin/python -c "import openvino as ov; print(ov.get_version())"   # 2027.0.0-<build>-c9a09296d2a
 
 # 3. The Intel GPU must be listed (e.g. ['CPU', 'GPU.0']); use its name for --ov-device below
 .venv/bin/python -c "import openvino as ov; print(ov.Core().available_devices)"
@@ -238,7 +261,7 @@ graph does not compile on the GPU.
 |---|---|---|
 | Local correlation gathered with plain indexing instead of `torch.diagonal` + pad + stack | `motion.py` (`STSSTransformation`) | OpenVINO has no `aten::diagonal` conversion rule. [#39529](https://github.com/openvinotoolkit/openvino/pull/39529) adds one; still open on 2026-12-18. |
 | Patchify split into two permutes, rank ≤ 8 | `tensor_image.py` | The previous single rank-10 permute exceeds the GPU plugin's rank limit. Output order is unchanged. |
-| RoPE ids: skip zero-length slice writes | `msat.py` (`_position_ids`) | OpenVINO constant folding fails on zero-element writes. |
+| RoPE ids: zero-length slice writes | `msat.py` (`_position_ids`) | **Dropped 2026-12-20; upstream code again.** Without physics tokens the last two writes are empty, and OpenVINO 2026.4.1 crashes (SIGFPE) constant-folding the zero-size `Broadcast` inside `convert_model`, with TorchScript tracing and `torch.export` alike. Fixed in 2026.5.0 by [#38353](https://github.com/openvinotoolkit/openvino/pull/38353); the `c9a0929` build converts the unguarded code (`physical-ai-studio/tmp_scripts/zero_len_slice_repro.py`). The guards were removed once the scripts started requiring OpenVINO 2027.0.0; a full RoboCasa export without them on the `c9a0929` build converts, and OV GPU.0 f32 vs torch fp32 is 1.1e-3 as before. |
 | `.mT` → `.transpose(-1, -2)` | `qwen3vl_execution.py` | No `aten::mT` conversion rule in 2026.4.1. [#38789](https://github.com/openvinotoolkit/openvino/pull/38789) (merged) adds one: the `c9a0929` build converts `.mT` with both TorchScript tracing and `torch.export`, with the correct output on CPU. The rewrite can go once RLDX-1 requires an OpenVINO release that has it. |
 | `original_inv_freq` gets its own storage (`clone()`) | `modeling_qwen3_vl.py` | Two buffers that alias one tensor break the tracer. |
 | Skip `create_causal_mask` when `text_attention` is planned | `modeling_qwen3_vl.py` | That mask is never used on the planned path, and its transformers vmap code does not trace. |
@@ -276,11 +299,12 @@ they match node names, width 1152 and bf16 constants, so they do not apply to ou
 
 **Upstream OpenVINO and oneDNN PRs** (status checked on GitHub on 2026-12-18). These PRs put our group 2 and
 group 4 changes and the plugin patches into OpenVINO and oneDNN, so that stock OpenVINO handles the unpatched
-RLDX-1 graph. Of the 13 PRs, 5 are merged, 6 are open and 2 are closed.
+RLDX-1 graph. Of the 14 PRs, 6 are merged, 6 are open and 2 are closed.
 
 | Our change | PR | Status | What the PR does | Does it replace ours? |
 |---|---|---|---|---|
 | `.mT` → `.transpose` (group 2) | [#38789](https://github.com/openvinotoolkit/openvino/pull/38789) [PyTorch FE] | merged | Adds an `aten::mT` conversion rule (part of a keypoint-detector coverage PR) | Yes, from the next OpenVINO release. Checked on the `c9a0929` build: `.mT` converts with tracing and `torch.export`, correct output on CPU. 2026.4.1 still needs the rewrite. |
+| Zero-length slice guards in `_position_ids` (group 2) | [#38353](https://github.com/openvinotoolkit/openvino/pull/38353) [Core] | merged, in 2026.5.0 | Zero-size output in the reference `Broadcast`, so constant folding no longer divides by zero | Yes, from 2026.5.0; dropped from RLDX-1 on 2026-12-20. Checked 2026-12-20: unguarded upstream code crashes conversion on 2026.4.1 (minimal case and real MSAT, trace and `torch.export`), and converts on CPU and GPU on the `c9a0929` build. It was not one of ours; Chon-Ming's workspace never needed the guard because it exports with master builds that contain it. |
 | `torch.diagonal` → plain indexing (group 2) | [#39529](https://github.com/openvinotoolkit/openvino/pull/39529) [PyTorch FE] | open, no approval | Adds an `aten::diagonal` converter (transpose/reshape + one `Gather`), for TorchScript, `torch.export` and `torch.compile` | Yes once merged. Until then the rewrite in `motion.py` stays. |
 | `masked_scatter_rows` (group 4) | [#40616](https://github.com/openvinotoolkit/openvino/pull/40616) [PyTorch FE] | open | Converts a row-mask `masked_scatter` to static `CumSum` + `Gather`, no `NonZero`; also adds a blocked integer `CumSum` on GPU | Yes, at conversion time. Check that its `CumSum` runs in int32/int64: on bool, OV keeps 8 bits and wraps at 256 rows. |
 | Batched vision attention (group 4) | [#40844](https://github.com/openvinotoolkit/openvino/pull/40844) [Transformations] `SplitSDPAConcatFusion` | open, approved | Merges `Split(Q,K,V) → N × SDPA → Concat` into one SDPA with the chunks as the batch; skips unequal splits and dynamic shapes | Yes for equal-size images (RoboCasa: 12 × 256 tokens). The merged SDPA must stay 4D with a non-boolean mask, or the GPU decomposes it. |
@@ -295,7 +319,7 @@ RLDX-1 graph. Of the 13 PRs, 5 are merged, 6 are open and 2 are closed.
 | — | [#39594](https://github.com/openvinotoolkit/openvino/pull/39594) [GPU] constant subgraphs in `propagate_constants` | merged | Runs constant subgraphs one connected group at a time with the main program's kernels, so a weight and its reordered copy are not all alive at once | No RLDX change involved. Lowers peak memory while compiling large IRs, which matters for the 12 GB f16 IR on the B390's shared memory. Not measured on RLDX. |
 
 Even with all of these merged, RLDX-1 keeps groups 1 and 3 and most of group 2: the conversion fixes (all but
-`.mT`, and `torch.diagonal` until #39529 merges), the VL-row rescale and the first-step untie
+`.mT` and the zero-length slice guards, and `torch.diagonal` until #39529 merges), the VL-row rescale and the first-step untie
 (physical-ai-studio#1428). It also keeps `--hidden-alignment` (#40660 was closed), the KV expansion for the text
 GQA and, for the f16 IR, `split_qkv()`.
 
@@ -777,11 +801,14 @@ they make stock OpenVINO fast as well, the f16 IR needs `split_qkv()` (patch 000
 and patch 0004 alone does not fuse our 5D GQA text attention.
 
 **Commands** (B70; on the B390 the same with the IRs copied over). Build the new series in a separate tree:
-`~/openvino` stays at `2abe4c9` with the old patches, to reproduce the earlier numbers.
+`~/openvino` stays at `2abe4c9` with the old patches, to reproduce the earlier numbers. For a new machine, use
+the wheel build in [Running latency and parity on a new machine](#running-latency-and-parity-on-a-new-machine)
+instead of steps 1 and 2 here.
 
 ```bash
 # 1. OpenVINO c9a0929 + the 9 patches. Python bindings for the RLDX-1 venv (Python 3.10)
-P=~/git/RLWRLD-RLDX-1.1-ROBOCASA-main-dec-9/patches/ov
+git clone https://github.com/intel-sandbox/RLWRLD-RLDX-1.1-ROBOCASA.git ~/git/RLWRLD-RLDX-1.1-ROBOCASA
+P=~/git/RLWRLD-RLDX-1.1-ROBOCASA/patches/ov
 git clone https://github.com/openvinotoolkit/openvino.git ~/openvino-c9a0 && cd ~/openvino-c9a0
 git checkout c9a09296d2a13e && git submodule update --init --recursive
 (cd src/plugins/intel_gpu/thirdparty/onednn_gpu && git checkout ea401d0eac9f && git apply "$P"/0001-onednn.patch)
@@ -2107,4 +2134,7 @@ Engineering:
 - [x] Commit `run_scripts/export/` and the model changes (on `dev-1.1-chon-ming`).
 - [ ] Drop the `.mT` rewrite once the minimum OpenVINO release includes #38789; drop the `torch.diagonal`
       rewrite after #39529 merges and ships (check both against stock OpenVINO before removing).
+- [x] Drop the zero-length slice guards in `msat.py` (#38353, OpenVINO 2026.5.0); done 2026-12-20 together with
+      requiring OpenVINO 2027.0.0 in the scripts.
+- [ ] Check whether #38353 also covers `_is_input` (empty tensors as graph inputs) before dropping that too.
 - [ ] Bump OpenVINO's oneDNN past #6754 (or wait for the release that does) and re-bench the B390.
