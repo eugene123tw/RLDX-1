@@ -1,9 +1,10 @@
 # RLDX-1.1 on OpenVINO (Intel Arc Pro B70): INT8 report
 
-Date: 2026-11-18, last updated 2026-12-20 (export optimizations, OV plugin patches, GR-1 full runs,
+Date: 2026-11-18, last updated 2026-12-21 (export optimizations, OV plugin patches, GR-1 full runs,
 RoboCasa INT8 sym closed loop on the optimized IR, Chon-Ming's 2026-12-09 workspace update, B390 and B70
 latency and RoboCasa INT8 sym and f16 closed loop on his new `c9a0929` build, upstream OpenVINO PR status,
-OpenVINO 2027.0.0 now required and built from Chon-Ming's patch series, zero-length slice guard dropped).
+OpenVINO 2027.0.0 now required and built from Chon-Ming's patch series, zero-length slice guard dropped,
+RoboCasa torch bf16 `compile` baseline).
 Code: branch `dev-1.1-chon-ming` of `eugene123tw/RLDX-1` (upstream `v1.1.0` + the export changes listed
 below). Checkpoints: `RLWRLD/RLDX-1.1-FT-LIBERO-IMG`, `RLDX-1.1-FT-ROBOCASA` and `RLDX-1.1-FT-GR1`, exported
 from the upstream model with `RLDX-1/run_scripts/export/rldx_openvino.py`. Devices: Arc Pro B70 (`GPU.0`)
@@ -57,6 +58,10 @@ OV f16 with the same optimized, layout-fix IR on the same build (another B70 hos
 significant: INT8 costs no measurable closed-loop accuracy on RoboCasa. The weak stove and microwave
 pick-and-place tasks are just as weak in f16, so they come from the checkpoint, not from INT8; see
 [f16 on the `c9a0929` build](#result-f16-on-the-c9a0929-build-full-protocol-24-tasks--50-episodes).
+Our own torch bf16 `compile` run (upstream `eval_robocasa.sh`, A100, same 1,200 scenes) scores **70.83 %**
+(850/1,200), below all four OV runs (71.6 % to 73.25 %) and 2.3 points below upstream's 73.1 %; no gap is
+significant. As on GR-1, OV f16 and INT8 match torch bf16 on the same scenes; see
+[torch bf16 `compile`](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes).
 
 GR-1 Tabletop (`RLDX-1.1-FT-GR1`, full upstream protocol, 1,200 episodes): INT8 asym (second B70 machine)
 scores **58.75 %**, OV f16 (this machine) **57.4 %** and our own torch bf16 `compile` run (upstream
@@ -1164,10 +1169,11 @@ The quick check ran end to end with the INT8 asym export. The latest run (2026-1
 pooled, no server errors. The first run on the 1/16 IR gave 8/10 (`TurnOnStove` 3/5). Lanes 0 to 4 produced `env00` to `env04`, as upstream's layout does. Ten
 episodes are too few to compare with the 72.3 % upstream reports for this checkpoint.
 
-For a torch baseline on the 3090, use the upstream launcher unchanged:
+For a torch baseline, use the upstream launcher unchanged:
 `N_GPUS=1 bash run_scripts/eval/robocasa_kitchen/eval_robocasa.sh RLWRLD/RLDX-1.1-FT-ROBOCASA` (`compile`, 5
 environments per process, then its swap chain). `N_EPISODES` and `TASK_LIMIT` work the same way for
-smoke runs.
+smoke runs. The full run is in
+[torch bf16 `compile`](#result-torch-bf16-compile-full-protocol-24-tasks--50-episodes).
 
 ### Result: INT8 sym, full protocol (24 tasks × 50 episodes)
 
@@ -1551,6 +1557,112 @@ Observations:
   easiest, so that ordering is within run-to-run noise.
 - Episodes 0 and 1 of every lane scored 180/240 (75.0 %), against 175, 182 (INT8 asym) and 177 (INT8 sym,
   `c9a0929`) on the same seeds.
+
+### Result: torch bf16 `compile`, full protocol (24 tasks × 50 episodes)
+
+```bash
+N_GPUS=1 CUDA_VISIBLE_DEVICES=0 bash run_scripts/eval/robocasa_kitchen/eval_robocasa.sh RLWRLD/RLDX-1.1-FT-ROBOCASA
+```
+
+Upstream launcher unchanged, on host `mclx-78`: 8 shards in turn on one NVIDIA A100-PCIE-40GB, each with its
+own `run_rldx_server.py` (default runtime profile `compile`, bf16), 5 environments per process, then the
+swap chain. Same protocol and scenes as the OV runs: seed 42, 5 lanes × 10 episodes per task, 16 actions per
+call, 720 steps (1,000 for `OpenDoubleDoor`). The noise stream is torch CUDA's, so episodes are comparable by
+scene, not bit for bit. Outputs are in `output_final/robocasa/RLWRLD/RLDX-1.1-FT-ROBOCASA/` (`manifest.json`:
+commit `f204c22`, dirty tree).
+
+| | Value |
+|---|---|
+| **Success** | **70.83 % (850/1,200)** |
+| 95 % binomial interval | about ±2.6 points (68.3 % to 73.4 %) |
+| Upstream, same checkpoint (Thor, 1,200 episodes, mean of 2 runs) | 73.1 % `compile` (-2.27 points), 71.4 % `any:fp8` (-0.57 points); README 72.3 % |
+| OV f16, `c9a0929` build | 71.6 % (+0.75 points vs torch) |
+| OV INT8 sym, `c9a0929` build | 73.25 % (+2.42 points vs torch) |
+| OV INT8 sym, `2abe4c9` build | 72.75 % (+1.92 points vs torch) |
+| OV INT8 asym, stock OpenVINO | 71.75 % (+0.92 points vs torch) |
+| Swap chain | before: 847/1,200 (70.58 %). Cycle 1 flagged 7 episodes (all failures, camera-view swap), re-ran them at one env: 3 turned into successes (`CloseDoubleDoor` env4 ep2, `CloseSingleDoor` env0 ep9, `PnPCounterToSink` env4 ep4). Cycle 2 flagged none |
+| Policy calls | 30,709 (mean 25.6 per episode) |
+| Wall time | about 8 h (2026-12-20 22:33, first episode, to 2026-12-21 06:34, chain complete), shards in turn |
+| Server errors | none (no error, traceback or NaN in any `eval.log` or shard log) |
+
+| Comparison | Gap | z | p (two-sided) |
+|---|---|---|---|
+| torch bf16 vs upstream `compile` (73.1 %) | -2.27 points | 1.24 | 0.22 |
+| torch bf16 vs upstream `any:fp8` (71.4 %) | -0.57 points | 0.31 | 0.76 |
+| OV f16, `c9a0929` vs torch bf16 | +0.75 points | 0.41 | 0.68 |
+| OV INT8 sym, `c9a0929` vs torch bf16 | +2.42 points | 1.32 | 0.19 |
+| OV INT8 sym, `2abe4c9` vs torch bf16 | +1.92 points | 1.04 | 0.30 |
+| OV INT8 asym vs torch bf16 | +0.92 points | 0.50 | 0.62 |
+
+Our torch bf16 baseline is below upstream's 73.1 % and below all four OV runs, and no gap is significant.
+As on GR-1 (torch 58.5 % vs upstream 60.3 %), our own torch run lands under upstream's number by about as
+much as the OV runs do, so the 0 to 1.5-point gaps between the OV runs and upstream's 73.1 % are run-to-run
+or host variation, not the OV export. On the same 1,200 scenes, OV f16 and INT8 (sym and asym) are at least
+as good as torch bf16 `compile`.
+
+The swap chain only concerns this run: upstream runs 5 environments per process, whose concurrent rendering
+can swap camera views. The OV runners run each lane at batch 1 and cannot hit it. It changed the score by
+3 episodes (0.25 points).
+
+By task family:
+
+| Family | Tasks | torch bf16 | f16, `c9a0929` | INT8 sym, `c9a0929` | INT8 sym, `2abe4c9` | INT8 asym |
+|---|---|---|---|---|---|---|
+| Drawer (open/close) | 2 | 95.0 % (95/100) | 92.0 % | 95.0 % | 94.0 % | 95.0 % |
+| Sink (faucet on/off, spout) | 3 | 96.0 % (144/150) | 94.7 % | 97.3 % | 94.0 % | 94.7 % |
+| Microwave (on/off) | 2 | 88.0 % (88/100) | 92.0 % | 92.0 % | 91.0 % | 90.0 % |
+| Doors (open/close, single/double) | 4 | 82.0 % (164/200) | 85.0 % | 90.5 % | 87.5 % | 85.5 % |
+| Coffee (setup mug, serve mug, press button) | 3 | 71.3 % (107/150) | 73.3 % | 76.0 % | 76.7 % | 74.7 % |
+| Pick and place | 8 | 54.0 % (216/400) | 53.25 % | 53.75 % | 54.75 % | 55.0 % |
+| Stove (on/off) | 2 | 36.0 % (36/100) | 40.0 % | 36.0 % | 38.0 % | 31.0 % |
+
+Per task, sorted by torch success. Mean policy calls over all episodes and over successful ones; the limit is
+45 calls, or 63 for `OpenDoubleDoor`:
+
+| Task | torch bf16 | Rate | Mean calls (all / success) | f16, `c9a0929` | INT8 sym, `c9a0929` | INT8 sym, `2abe4c9` | INT8 asym |
+|---|---|---|---|---|---|---|---|
+| CloseDrawer | 50/50 | 100 % | 12.2 / 12.2 | 50/50 | 50/50 | 50/50 | 50/50 |
+| CloseSingleDoor | 49/50 | 98 % | 16.5 / 15.9 | 49/50 | 49/50 | 50/50 | 49/50 |
+| CoffeePressButton | 49/50 | 98 % | 8.5 / 7.7 | 49/50 | 49/50 | 49/50 | 49/50 |
+| TurnOffMicrowave | 49/50 | 98 % | 15.0 / 14.4 | 50/50 | 50/50 | 49/50 | 50/50 |
+| TurnSinkSpout | 49/50 | 98 % | 9.1 / 8.3 | 49/50 | 49/50 | 46/50 | 49/50 |
+| TurnOnSinkFaucet | 48/50 | 96 % | 16.4 / 15.2 | 47/50 | 50/50 | 48/50 | 46/50 |
+| TurnOffSinkFaucet | 47/50 | 94 % | 14.1 / 12.1 | 46/50 | 47/50 | 47/50 | 47/50 |
+| OpenDrawer | 45/50 | 90 % | 16.7 / 13.6 | 42/50 | 45/50 | 44/50 | 45/50 |
+| CloseDoubleDoor | 41/50 | 82 % | 27.9 / 24.2 | 43/50 | 47/50 | 43/50 | 44/50 |
+| CoffeeServeMug | 39/50 | 78 % | 26.3 / 21.0 | 39/50 | 40/50 | 40/50 | 42/50 |
+| PnPCounterToSink | 39/50 | 78 % | 29.6 / 25.3 | 41/50 | 40/50 | 36/50 | 42/50 |
+| TurnOnMicrowave | 39/50 | 78 % | 21.8 / 15.2 | 42/50 | 42/50 | 42/50 | 40/50 |
+| OpenDoubleDoor | 38/50 | 76 % | 48.9 / 44.4 | 40/50 | 47/50 | 44/50 | 40/50 |
+| PnPSinkToCounter | 38/50 | 76 % | 23.1 / 16.2 | 36/50 | 37/50 | 39/50 | 37/50 |
+| OpenSingleDoor | 36/50 | 72 % | 24.2 / 16.1 | 38/50 | 38/50 | 38/50 | 38/50 |
+| PnPStoveToCounter | 33/50 | 66 % | 26.7 / 17.2 | 31/50 | 35/50 | 31/50 | 34/50 |
+| PnPCounterToCab | 29/50 | 58 % | 29.3 / 17.9 | 30/50 | 30/50 | 29/50 | 28/50 |
+| PnPCounterToStove | 28/50 | 56 % | 32.2 / 22.2 | 26/50 | 23/50 | 33/50 | 26/50 |
+| PnPCabToCounter | 21/50 | 42 % | 35.0 / 21.2 | 19/50 | 22/50 | 22/50 | 19/50 |
+| TurnOnStove | 20/50 | 40 % | 32.1 / 12.7 | 21/50 | 20/50 | 22/50 | 19/50 |
+| CoffeeSetupMug | 19/50 | 38 % | 34.1 / 16.3 | 22/50 | 25/50 | 26/50 | 21/50 |
+| TurnOffStove | 16/50 | 32 % | 36.8 / 19.3 | 19/50 | 16/50 | 16/50 | 12/50 |
+| PnPCounterToMicrowave | 14/50 | 28 % | 40.0 / 27.1 | 14/50 | 14/50 | 12/50 | 16/50 |
+| PnPMicrowaveToCounter | 14/50 | 28 % | 37.8 / 19.4 | 16/50 | 14/50 | 17/50 | 18/50 |
+
+Observations:
+- All 350 failures ran to the step limit (45 calls, 63 for `OpenDoubleDoor`), as in all four OV runs. No
+  episode ended early.
+- The weak tasks are the same as in every OV run: the stove (`TurnOffStove` 32 %, `TurnOnStove` 40 %),
+  microwave pick and place (28 % both ways), `PnPCabToCounter` (42 %) and `CoffeeSetupMug` (38 %). Torch
+  bf16 has them too, which confirms they come from the checkpoint, not from the OV export or INT8.
+- Per task, torch is above OV f16 on 7 tasks, equal on 6 and below on 11; against INT8 sym (`c9a0929`)
+  above on 2, equal on 10 and below on 12; against INT8 asym above on 7, equal on 6 and below on 11. The
+  largest per-task gaps are `OpenDoubleDoor` (38 vs 47) and `CloseDoubleDoor` and `CoffeeSetupMug` (-6 each)
+  against INT8 sym (`c9a0929`); against f16 and INT8 asym all are within 4 episodes.
+- Doors are the family where torch is lowest (82.0 %, against 85.0 % to 90.5 % for the OV runs). Against
+  INT8 sym on `c9a0929` (90.5 %) that is p ≈ 0.01 on its own, not significant over 7 families; against f16
+  (85.0 %) p ≈ 0.4. Three of the 7 swap-flagged episodes were door tasks.
+- Per lane (scene layout seed), success ranges from 162/240 (67.5 %, lane 3) to 177/240 (73.75 %, lane 1);
+  lane 0 172, lane 2 175, lane 4 164. Lane 3 is the hardest here too, as in both INT8 sym runs.
+- Episodes 0 and 1 of every lane scored 165/240 (68.75 %), against 175 to 182 for the OV runs on the same
+  seeds.
 
 ## GR-1 Tabletop (`RLDX-1.1-FT-GR1`): validation plan
 
@@ -2038,6 +2150,7 @@ Observations:
 | `RLDX-1/output_final/robocasa/rldx11_ov_a128_opt_int8sym/` | Full-protocol RoboCasa INT8 sym run, optimized IR + OV plugin patches |
 | `RLDX-1/output_final/robocasa/rldx11_ov_int8sym_opt/` | Full-protocol RoboCasa INT8 sym run, layout-fix IR on the `c9a0929` build (2026-12-11) |
 | Host `fst-System-Product-Name`: `~/RLDX-1/output_final/robocasa/rldx11_ov_f16/` | Full-protocol RoboCasa f16 run, layout-fix IR on the `c9a0929` build (2026-12-18) |
+| `RLDX-1/output_final/robocasa/RLWRLD/RLDX-1.1-FT-ROBOCASA/` | Full-protocol RoboCasa torch bf16 `compile` run (A100, upstream `eval_robocasa.sh`, 2026-12-21); `swap_cycles.json` lists the swap-chain re-runs |
 | `RLDX-1/output_final/gr1_tabletop/RLWRLD_RLDX-1.1-FT-GR1/h8_uniform_ep50_seed42_resetproto/` | Full-protocol GR-1 torch bf16 `compile` run (A100, upstream `eval_gr1.sh`) |
 
 ## TODO
@@ -2099,7 +2212,7 @@ frames, 24 kitchen tasks × 50 episodes, success 73.1 % `compile` / 71.4 % `any:
       untouched): same protocol, each lane at batch 1. Quick check passed (2 tasks × 5 episodes).
 - [x] OV INT8 asym on the B70, `N_EPISODES=10`: 72.9 % (175/240).
 - [x] OV f16 on the B70, same protocol, to compare with INT8 asym: superseded by the full-protocol run below.
-- [ ] Torch baseline on the RTX 3090 with upstream `eval_robocasa.sh` (`N_GPUS=1`).
+- [x] Torch baseline with upstream `eval_robocasa.sh` (`N_GPUS=1`): 70.83 % (850/1,200), on an A100.
 - [x] Full protocol (`N_EPISODES=50`) for INT8 asym: 71.8 % (861/1,200), second machine.
 - [x] Full protocol for INT8 sym on the optimized IR with the plugin patches: 72.75 % (873/1,200).
 - [x] Full protocol (`N_EPISODES=50`) for f16, to compare with INT8 per task (stove, microwave PnP):
