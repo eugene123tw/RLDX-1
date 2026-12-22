@@ -61,15 +61,10 @@ class TensorImageSpec:
         merge = self.merge_size
         rows, cols = height // (patch * merge), width // (patch * merge)
         # Split merge windows, then patches, keeping tensors at rank <= 8 (OpenVINO GPU limit).
-        # Output order matches the previous single rank-10 permute and the HF Qwen3-VL processor:
-        # windows row-major, then (merge_h, merge_w) patches, each flattened as (C, T, ph, pw).
-        # (count, H, W, C) -> (count, rows, merge*ph, cols, merge*pw*C)
         windows = normalized.reshape(count, rows, merge * patch, cols, merge * patch * channels)
-        # -> (count*rows*cols, merge_h, ph, merge_w, pw, C)
         windows = windows.permute(0, 1, 3, 2, 4).reshape(
             count * rows * cols, merge, patch, merge, patch, channels
         )
-        # -> (n_patches, C, 1, ph, pw), then repeat the still image over the temporal patch.
         patches = windows.permute(0, 1, 3, 5, 2, 4).reshape(-1, channels, 1, patch, patch)
         patches = patches.expand(-1, -1, temporal, -1, -1)
         return patches.reshape(

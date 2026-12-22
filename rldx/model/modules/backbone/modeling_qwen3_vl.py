@@ -479,7 +479,6 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         # Dynamic RoPE resets must use the original FP32 values on the current
         # device too. Neither derived frequency table belongs in checkpoints.
-        # Own storage: two buffers aliasing one tensor trip up graph tracers (OpenVINO export).
         self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
 
         self.mrope_section = config.rope_scaling.get("mrope_section", [24, 20, 20])
