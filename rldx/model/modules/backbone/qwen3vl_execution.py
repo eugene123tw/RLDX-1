@@ -201,7 +201,6 @@ def _sdpa_attend(query, key, value, layout, scale):
     segment = (layout.cu_seqlens <= positions[:, None]).sum(-1).view(batch, 1, length)
     causal = torch.ones(length, length, dtype=torch.bool, device=query.device).tril()
     mask = (segment.mT == segment).unsqueeze(1) & causal
-    # OpenVINO >= 2027 converts enable_gqa to a 4D SDPA whose KV broadcast the GPU fuses (#39415).
     attended = F.scaled_dot_product_attention(
         query, key, value, attn_mask=mask, scale=scale, enable_gqa=True
     )
